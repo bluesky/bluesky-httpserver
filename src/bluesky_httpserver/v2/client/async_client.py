@@ -31,6 +31,7 @@ from .models import (
     Queue,
     QueueExecution,
     Readiness,
+    Suspension,
 )
 
 logger = logging.getLogger(__name__)
@@ -703,6 +704,92 @@ class AsyncQueueServerClient:
                 for operation_id, operation_version, parameters in operations
             ],
         }
+
+    async def suspensions(self) -> list[Suspension]:
+        """Return every suspended identity and client application, oldest first.
+
+        Returns
+        -------
+        list of Suspension
+        """
+        response = await self._request("GET", f"{_API}/suspensions")
+        return [Suspension.model_validate(suspension) for suspension in response.json()["suspensions"]]
+
+    async def suspend(
+        self,
+        kind: Literal["principal", "client"],
+        subject: str,
+        note: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> Suspension:
+        """Refuse every request of an identity, or through a client application, until the suspension is lifted.
+        Needs the Admin role.
+
+        Its event streams end as well. Control and pending proposals stay as they are.
+
+        Parameters
+        ----------
+        kind : {"principal", "client"}
+            Whether ``subject`` is an identity or a client application.
+        subject : str
+            The principal or client application, as named in tokens and events.
+        note : str
+            Why; recorded in the suspension and the ``access.suspended`` event.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Suspension
+
+        Raises
+        ------
+        ApiError
+            Code ``already_suspended`` if it is suspended already, or ``cannot_suspend_self`` if it is the
+            caller's own identity or client application.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/suspensions",
+            json={"kind": kind, "subject": subject, "note": note},
+            revision=None,
+            idempotency_key=idempotency_key,
+        )
+        return Suspension.model_validate_json(response.content)
+
+    async def lift_suspension(
+        self, kind: Literal["principal", "client"], subject: str, *, idempotency_key: str | None = None
+    ) -> list[Suspension]:
+        """Accept the requests of a suspended identity or client application again. Needs the Admin role.
+
+        Parameters
+        ----------
+        kind : {"principal", "client"}
+            Whether ``subject`` is an identity or a client application.
+        subject : str
+            The suspended principal or client application.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        list of Suspension
+            The suspensions that remain.
+
+        Raises
+        ------
+        ApiError
+            Code ``not_found`` if it is not suspended.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/suspensions/lift",
+            json={"kind": kind, "subject": subject},
+            revision=None,
+            idempotency_key=idempotency_key,
+        )
+        return [Suspension.model_validate(suspension) for suspension in response.json()["suspensions"]]
 
     async def submit(
         self,

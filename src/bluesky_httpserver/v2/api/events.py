@@ -10,6 +10,8 @@ from typing import Annotated
 from fastapi import APIRouter, Header, Query
 from fastapi.responses import StreamingResponse
 
+from ..identity import Principal
+from ..store import EventType, SuspensionKind
 from .dependencies import ReadPrincipal, Services, ServicesDep
 from .errors import ApiError, error_responses
 from .models import EventPage, EventView
@@ -65,7 +67,8 @@ async def stream_events(
 
     The cursor is `Last-Event-ID` if present, else `after`, so a reconnecting `EventSource` resumes where it
     left off. The stream ends when the caller's token expires; reconnect with a fresh token and
-    `Last-Event-ID` to continue without gaps.
+    `Last-Event-ID` to continue without gaps. It also ends once the caller's identity or client is suspended,
+    right after the `access.suspended` event.
     """
     cursor = after
     if last_event_id is not None:
@@ -73,22 +76,27 @@ async def stream_events(
             raise ApiError("invalid_last_event_id", "Last-Event-ID must be a non-negative integer")
         cursor = int(last_event_id)
     return StreamingResponse(
-        _stream(services, cursor, principal.expires_at),
+        _stream(services, principal, cursor),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache"},
     )
 
 
-async def _stream(services: Services, cursor: int, expires_at: float) -> AsyncIterator[bytes]:
+async def _stream(services: Services, principal: Principal, cursor: int) -> AsyncIterator[bytes]:
+    own = {(SuspensionKind.PRINCIPAL.value, principal.id), (SuspensionKind.CLIENT.value, principal.client_id)}
     while True:
         events = await services.store.events_after(cursor, limit=_STREAM_BATCH)
         for event in events:
             cursor = event.event_id
             data = EventView.from_record(event).model_dump_json()
             yield f"id: {event.event_id}\nevent: {event.event_type.value}\ndata: {data}\n\n".encode()
+            if event.event_type is EventType.ACCESS_SUSPENDED and (
+                (event.payload["kind"], event.payload["subject"]) in own
+            ):
+                return  # the caller is suspended; a reconnect is refused while the suspension lasts
         if len(events) == _STREAM_BATCH:
             continue  # drain the backlog before waiting
-        remaining = expires_at - services.clock()
+        remaining = principal.expires_at - services.clock()
         if remaining <= 0:
             return  # the token has expired; the client reconnects with a fresh one and Last-Event-ID
         # The heartbeat also bounds how long a silently disconnected client holds the stream.

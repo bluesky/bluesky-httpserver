@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from ..._version import __version__
-from . import control, events, proposals, queue
+from . import access, control, events, proposals, queue
 from .dependencies import ReadPrincipal, ServicesDep
 from .errors import install_error_handlers
 from .middleware import RequestIdMiddleware
@@ -31,14 +31,14 @@ the facility identity provider. Each role includes those above it.
 | Propose | `QueueServer.Propose` | making, revising and withdrawing its own proposals |
 | Operate | `QueueServer.Operate` | taking control; with control, approving and rejecting proposals, editing and \
 starting the queue, and acknowledging recovery; stopping at any time |
-| Admin | `QueueServer.Admin` | everything Operate allows |
+| Admin | `QueueServer.Admin` | suspending an identity or a client application |
 
 A request may use the lowest of: the role its identity holds; for a token acting for a person, the delegated
 scope it was issued for (`Queue.Read`, `Queue.Propose`, `Queue.Operate` or `Queue.Admin`); and the cap of the
 client application it was issued to. A token from a client application this controller does not accept is
-refused with 403 `client_not_allowed`. Every change is recorded as the principal's, together with its client:
-`proposed_via` on proposals, `submitted_via` on operations, `started_via` on queue executions and `client_id` on
-events.
+refused with 403 `client_not_allowed`, and one from a suspended identity or client with 403 `suspended`. Every
+change is recorded as the principal's, together with its client: `proposed_via` on proposals, `submitted_via` on
+operations, `started_via` on queue executions and `client_id` on events.
 
 ## Proposing work
 
@@ -100,6 +100,12 @@ started. `GET /api/v2/active-execution` names the running queue execution and it
   role, with control) clears the block; queued operations stay queued.
 - `GET /ready` says whether work can run now, and if not, why.
 
+## Access
+
+`GET /api/v2/suspensions` lists suspended identities and client applications. An Admin suspends one with
+`POST /api/v2/suspensions` and a note, and lifts the suspension with `POST /api/v2/suspensions/lift`. A
+suspended caller's requests are refused at once and its event streams end.
+
 ## Responses
 
 - Every response carries an `X-Request-ID` header.
@@ -122,6 +128,7 @@ _TAGS = [
         "description": "Who may change the queue and start it; one holder at a time, until released or taken.",
     },
     {"name": "events", "description": "Everything that happens to the queue, paged or streamed."},
+    {"name": "access", "description": "Suspensions of identities and client applications."},
     {"name": "health", "description": "Liveness and readiness; need no token."},
 ]
 
@@ -186,4 +193,5 @@ def create_app(lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]])
     app.include_router(control.router, prefix="/api/v2")
     app.include_router(proposals.router, prefix="/api/v2")
     app.include_router(events.router, prefix="/api/v2")
+    app.include_router(access.router, prefix="/api/v2")
     return app

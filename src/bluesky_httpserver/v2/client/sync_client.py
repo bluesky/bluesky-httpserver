@@ -23,6 +23,7 @@ from .models import (
     Queue,
     QueueExecution,
     Readiness,
+    Suspension,
 )
 
 T = TypeVar("T")
@@ -260,6 +261,27 @@ class QueueServerClient:
                 proposal_uid, version, revision=revision, idempotency_key=idempotency_key
             )
         )
+
+    def suspensions(self) -> list[Suspension]:
+        """Blocking `AsyncQueueServerClient.suspensions`."""
+        return self._run(self._client.suspensions())
+
+    def suspend(
+        self,
+        kind: Literal["principal", "client"],
+        subject: str,
+        note: str,
+        *,
+        idempotency_key: str | None = None,
+    ) -> Suspension:
+        """Blocking `AsyncQueueServerClient.suspend`."""
+        return self._run(self._client.suspend(kind, subject, note, idempotency_key=idempotency_key))
+
+    def lift_suspension(
+        self, kind: Literal["principal", "client"], subject: str, *, idempotency_key: str | None = None
+    ) -> list[Suspension]:
+        """Blocking `AsyncQueueServerClient.lift_suspension`."""
+        return self._run(self._client.lift_suspension(kind, subject, idempotency_key=idempotency_key))
 
     def submit(
         self,

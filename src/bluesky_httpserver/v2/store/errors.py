@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .records import AttemptState, OperationState, ProposalState, QueueExecutionState
+from .records import AttemptState, OperationState, ProposalState, QueueExecutionState, SuspensionKind
 
 
 class StoreError(Exception):
@@ -171,3 +171,22 @@ class StaleProposal(StoreError):
         self.expected = expected
         self.current = current
         super().__init__(f"proposal {proposal_uid} is at version {current}, not {expected}")
+
+
+class AlreadySuspended(StoreError):
+    def __init__(self, kind: SuspensionKind, subject: str):
+        self.kind = kind
+        self.subject = subject
+        super().__init__(f"{kind.value} {subject} is already suspended")
+
+
+class SuspensionNotFound(StoreError):
+    def __init__(self, kind: SuspensionKind, subject: str):
+        self.kind = kind
+        self.subject = subject
+        super().__init__(f"{kind.value} {subject} is not suspended")
+
+
+class SelfSuspension(StoreError):
+    def __init__(self) -> None:
+        super().__init__("an administrator cannot suspend their own identity or client")

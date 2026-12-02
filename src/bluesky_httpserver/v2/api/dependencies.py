@@ -12,7 +12,7 @@ from fastapi.openapi.models import HTTPBearer as HTTPBearerModel
 from fastapi.security.base import SecurityBase
 
 from ..gateway import WorkerGateway
-from ..identity import Authenticator, Principal, Role, authorize, bearer_token
+from ..identity import Authenticator, Principal, Role, Suspended, authorize, bearer_token
 from ..store import Store
 
 
@@ -85,8 +85,15 @@ _bearer_authorization = _BearerAuthorization()
 async def authenticated_principal(
     services: ServicesDep, authorization: Annotated[str | None, Depends(_bearer_authorization)]
 ) -> Principal:
-    """The caller identified by the request's bearer token; every route but ``/health`` and ``/ready`` needs it."""
-    return await services.authenticator.authenticate(bearer_token(authorization))
+    """The caller identified by the request's bearer token; every route but ``/health`` and ``/ready`` needs it.
+
+    Raises `Suspended` if the caller's identity or client application is suspended.
+    """
+    principal = await services.authenticator.authenticate(bearer_token(authorization))
+    suspension = await services.store.read(lambda tx: tx.suspension_of(principal.id, principal.client_id))
+    if suspension is not None:
+        raise Suspended(suspension.kind.value, suspension.subject)
+    return principal
 
 
 def require_role(role: Role) -> Callable[..., Awaitable[Principal]]:

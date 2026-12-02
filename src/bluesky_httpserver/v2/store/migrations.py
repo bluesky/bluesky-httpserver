@@ -103,6 +103,17 @@ _MIGRATION_1 = Migration(
         )
         """,
         """
+        CREATE TABLE suspensions(
+            kind TEXT NOT NULL CHECK(kind IN ('principal', 'client')),
+            subject TEXT NOT NULL,
+            note TEXT NOT NULL,
+            suspended_by TEXT NOT NULL,
+            suspended_via TEXT NOT NULL,
+            suspended_at INTEGER NOT NULL CHECK(suspended_at >= 0),
+            PRIMARY KEY(kind, subject)
+        )
+        """,
+        """
         CREATE TABLE queue_executions(
             queue_execution_uid TEXT PRIMARY KEY,
             state TEXT NOT NULL CHECK(state IN ('running', 'stopping', 'blocked', 'completed', 'stopped')),

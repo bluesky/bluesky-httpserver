@@ -30,6 +30,8 @@ from ..store import (
     QueueExecutionRecord,
     QueueExecutionState,
     QueueSnapshot,
+    SuspensionKind,
+    SuspensionRecord,
 )
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -74,6 +76,27 @@ class ControlTakeover(_RequestBody):
 
     note: _Note
     """Why control is taken; recorded in the `control.taken` event."""
+
+
+class SuspensionRequest(_RequestBody):
+    """Refuse every request of an identity, or through a client application, until the suspension is lifted."""
+
+    kind: SuspensionKind
+    """`principal` to suspend an identity, whichever client it acts through; `client` to suspend a client
+    application, whoever it acts for."""
+    subject: str = Field(min_length=1, max_length=255)
+    """The principal or client application, as named in tokens and events."""
+    note: _Note
+    """Why; recorded in the suspension and the `access.suspended` event."""
+
+
+class SuspensionLift(_RequestBody):
+    """Accept the requests of a suspended identity or client application again."""
+
+    kind: SuspensionKind
+    """Whether `subject` is an identity or a client application."""
+    subject: str = Field(min_length=1, max_length=255)
+    """The suspended principal or client application."""
 
 
 class RecoveryAcknowledgement(_RequestBody):
@@ -299,6 +322,41 @@ class ControlState(_Model):
 
     control: ControlView | None
     """The grant of control; null when nobody holds control."""
+
+
+class SuspensionView(_Model):
+    """An identity or client application whose requests are refused until the suspension is lifted."""
+
+    kind: SuspensionKind
+    """Whether `subject` is an identity or a client application."""
+    subject: str
+    """The suspended principal or client application."""
+    note: str
+    """Why it was suspended."""
+    suspended_by: str
+    """Administrator who suspended it."""
+    suspended_via: str
+    """Client application the administrator acted through."""
+    suspended_at: datetime
+    """When it was suspended."""
+
+    @classmethod
+    def from_record(cls, record: SuspensionRecord) -> SuspensionView:
+        return cls(
+            kind=record.kind,
+            subject=record.subject,
+            note=record.note,
+            suspended_by=record.suspended_by,
+            suspended_via=record.suspended_via,
+            suspended_at=utc(record.suspended_at),
+        )
+
+
+class SuspensionList(_Model):
+    """Every suspension, oldest first."""
+
+    suspensions: list[SuspensionView]
+    """The suspensions; empty when nothing is suspended."""
 
 
 class QueueExecutionView(_Model):

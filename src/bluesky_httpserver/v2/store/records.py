@@ -119,6 +119,10 @@ class EventType(StrEnum):
         An operator rejected a pending proposal, with a note saying why.
     PROPOSAL_APPROVED
         An operator approved a pending proposal; its operations were added to the end of the queue.
+    ACCESS_SUSPENDED
+        An administrator suspended an identity or a client application, with a note saying why.
+    ACCESS_RESTORED
+        An administrator lifted the suspension of an identity or a client application.
     WORKER_FENCED
         A principal acknowledged recovery while RE Manager reported the worker idle; the block was cleared.
     """
@@ -148,6 +152,8 @@ class EventType(StrEnum):
     PROPOSAL_WITHDRAWN = "proposal.withdrawn"
     PROPOSAL_REJECTED = "proposal.rejected"
     PROPOSAL_APPROVED = "proposal.approved"
+    ACCESS_SUSPENDED = "access.suspended"
+    ACCESS_RESTORED = "access.restored"
     WORKER_FENCED = "worker.fenced"
 
 
@@ -238,6 +244,21 @@ class ProposalState(StrEnum):
     WITHDRAWN = "withdrawn"
     REJECTED = "rejected"
     APPROVED = "approved"
+
+
+class SuspensionKind(StrEnum):
+    """What a suspension refuses.
+
+    Attributes
+    ----------
+    PRINCIPAL
+        Every request of one identity, whichever client it acts through.
+    CLIENT
+        Every request through one client application, whoever it acts for.
+    """
+
+    PRINCIPAL = "principal"
+    CLIENT = "client"
 
 
 @dataclass(frozen=True)
@@ -390,6 +411,34 @@ class ControlRecord:
     control_uid: str
     holder: str
     acquired_at: int
+
+
+@dataclass(frozen=True)
+class SuspensionRecord:
+    """An identity or client application whose requests are refused until the suspension is lifted.
+
+    Attributes
+    ----------
+    kind : SuspensionKind
+        Whether ``subject`` is an identity or a client application.
+    subject : str
+        The principal or client application suspended.
+    note : str
+        Why it was suspended.
+    suspended_by : str
+        Administrator who suspended it.
+    suspended_via : str
+        Client application the administrator acted through.
+    suspended_at : int
+        When it was suspended.
+    """
+
+    kind: SuspensionKind
+    subject: str
+    note: str
+    suspended_by: str
+    suspended_via: str
+    suspended_at: int
 
 
 @dataclass(frozen=True)

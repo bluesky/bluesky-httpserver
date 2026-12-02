@@ -9,6 +9,7 @@ from .principal import (
     InsufficientRole,
     Principal,
     Role,
+    Suspended,
     authorize,
     bearer_token,
 )
@@ -23,6 +24,7 @@ __all__ = [
     "OidcSettings",
     "Principal",
     "Role",
+    "Suspended",
     "authorize",
     "bearer_token",
 ]

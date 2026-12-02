@@ -20,7 +20,7 @@ class Role(IntEnum):
         Claim, release and take control; with control, approve and reject proposals, edit the queue, start a queue
         execution and acknowledge recovery; stop at any time without control.
     ADMIN
-        Manage access; no route needs it yet.
+        Suspend an identity or a client application, and lift the suspension.
     """
 
     READ = 1
@@ -87,6 +87,15 @@ class ClientNotAllowed(Exception):
     def __init__(self, client_id: str):
         self.client_id = client_id
         super().__init__(f"client application {client_id} is not accepted")
+
+
+class Suspended(Exception):
+    """The caller's identity or the client application it acts through is suspended."""
+
+    def __init__(self, kind: str, subject: str):
+        self.kind = kind
+        self.subject = subject
+        super().__init__(f"{kind} {subject} is suspended")
 
 
 class InsufficientRole(Exception):

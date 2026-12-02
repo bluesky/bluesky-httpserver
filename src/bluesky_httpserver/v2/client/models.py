@@ -188,6 +188,23 @@ class Control(_View):
     """When it was claimed or taken."""
 
 
+class Suspension(_View):
+    """An identity or client application whose requests are refused until the suspension is lifted."""
+
+    kind: str
+    """`principal` for an identity, `client` for a client application."""
+    subject: str
+    """The suspended principal or client application."""
+    note: str
+    """Why it was suspended."""
+    suspended_by: str
+    """Administrator who suspended it."""
+    suspended_via: str
+    """Client application the administrator acted through."""
+    suspended_at: datetime
+    """When it was suspended."""
+
+
 class QueueExecution(_View):
     """One run of the queue."""
 

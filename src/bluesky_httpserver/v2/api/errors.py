@@ -16,8 +16,15 @@ from starlette.exceptions import HTTPException
 
 from ..catalog import InvalidParameters, UnknownOperation
 from ..gateway import CatalogUnavailable, NoFenceEvidence
-from ..identity import AuthenticationFailed, ClientNotAllowed, IdentityProviderUnavailable, InsufficientRole
+from ..identity import (
+    AuthenticationFailed,
+    ClientNotAllowed,
+    IdentityProviderUnavailable,
+    InsufficientRole,
+    Suspended,
+)
 from ..store import (
+    AlreadySuspended,
     AttemptNotFound,
     AttemptNotLive,
     ControlHeld,
@@ -35,8 +42,10 @@ from ..store import (
     ProposalNotFound,
     ProposalNotPending,
     QueueEmpty,
+    SelfSuspension,
     StaleProposal,
     StaleRevision,
+    SuspensionNotFound,
 )
 from .models import ErrorBody, ErrorEnvelope, utc
 
@@ -60,6 +69,9 @@ ERRORS: dict[str, ErrorCode] = {
     ),
     "client_not_allowed": ErrorCode(
         403, "The token was issued to a client application this controller does not accept."
+    ),
+    "suspended": ErrorCode(
+        403, "The caller's identity or client application is suspended; `details` gives `kind` and `subject`."
     ),
     "invalid_request": ErrorCode(
         422, "The body, a query or a path parameter is malformed; `details.errors` lists each problem."
@@ -92,7 +104,7 @@ ERRORS: dict[str, ErrorCode] = {
         "The queue changed after the `If-Match` revision and nothing was written; the `ETag` header and"
         " `details.current_revision` give the current revision. Re-read before deciding again.",
     ),
-    "not_found": ErrorCode(404, "No such route, operation, attempt, queue execution or proposal."),
+    "not_found": ErrorCode(404, "No such route, operation, attempt, queue execution, proposal or suspension."),
     "method_not_allowed": ErrorCode(405, "The route does not accept this method."),
     "operation_not_queued": ErrorCode(
         409, "The operation is no longer queued: it was cancelled or replaced, or has been taken to run."
@@ -100,6 +112,11 @@ ERRORS: dict[str, ErrorCode] = {
     "not_proposer": ErrorCode(403, "Only the identity that made a proposal may revise or withdraw it."),
     "proposal_not_pending": ErrorCode(
         409, "The proposal is no longer pending: it was approved, rejected or withdrawn."
+    ),
+    "already_suspended": ErrorCode(409, "That identity or client application is already suspended."),
+    "cannot_suspend_self": ErrorCode(
+        409,
+        "An administrator cannot suspend their own identity or the client application they are calling through.",
     ),
     "stale_proposal": ErrorCode(
         409,
@@ -141,6 +158,7 @@ AUTHENTICATION_ERRORS = (
     "insufficient_role",
     "identity_provider_unavailable",
     "client_not_allowed",
+    "suspended",
 )
 """Errors every route but ``/health`` and ``/ready`` may return."""
 
@@ -203,6 +221,9 @@ _CODES: dict[type[Exception], str] = {
     ExecutionNotFound: "not_found",
     AttemptNotFound: "not_found",
     ProposalNotFound: "not_found",
+    SuspensionNotFound: "not_found",
+    AlreadySuspended: "already_suspended",
+    SelfSuspension: "cannot_suspend_self",
     NotProposer: "not_proposer",
     ProposalNotPending: "proposal_not_pending",
     OperationNotPending: "operation_not_queued",
@@ -239,6 +260,10 @@ async def _insufficient_role(request: Request, exc: InsufficientRole) -> JSONRes
     return error_response(
         request, "insufficient_role", str(exc), details={"required_role": exc.required.claim_value}
     )
+
+
+async def _suspended(request: Request, exc: Suspended) -> JSONResponse:
+    return error_response(request, "suspended", str(exc), details={"kind": exc.kind, "subject": exc.subject})
 
 
 async def _control_held(request: Request, exc: ControlHeld) -> JSONResponse:
@@ -293,6 +318,7 @@ def install_error_handlers(app: FastAPI) -> None:
         app.exception_handler(exc_class)(_plain)
     app.exception_handler(AuthenticationFailed)(_authentication_failed)
     app.exception_handler(InsufficientRole)(_insufficient_role)
+    app.exception_handler(Suspended)(_suspended)
     app.exception_handler(ControlHeld)(_control_held)
     app.exception_handler(StaleRevision)(_stale_revision)
     app.exception_handler(StaleProposal)(_stale_proposal)

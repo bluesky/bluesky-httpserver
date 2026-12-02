@@ -1,6 +1,7 @@
 """Durable SQLite store of the bluesky-httpserver v2 controller."""
 
 from .errors import (
+    AlreadySuspended,
     AttemptNotFound,
     AttemptNotLive,
     ControlHeld,
@@ -22,11 +23,13 @@ from .errors import (
     ProposalNotPending,
     QueueEmpty,
     SchemaMismatch,
+    SelfSuspension,
     StaleProposal,
     StaleRevision,
     StoreError,
     StoreLocked,
     StoreNotFound,
+    SuspensionNotFound,
 )
 from .records import (
     ActorKind,
@@ -47,11 +50,14 @@ from .records import (
     QueueExecutionState,
     QueueSnapshot,
     StoredResponse,
+    SuspensionKind,
+    SuspensionRecord,
 )
 from .store import ReadTransaction, Store, Transaction
 
 __all__ = [
     "ActorKind",
+    "AlreadySuspended",
     "AttemptNotFound",
     "AttemptNotLive",
     "AttemptRecord",
@@ -90,6 +96,7 @@ __all__ = [
     "QueueSnapshot",
     "ReadTransaction",
     "SchemaMismatch",
+    "SelfSuspension",
     "StaleProposal",
     "StaleRevision",
     "Store",
@@ -97,5 +104,8 @@ __all__ = [
     "StoreLocked",
     "StoreNotFound",
     "StoredResponse",
+    "SuspensionKind",
+    "SuspensionNotFound",
+    "SuspensionRecord",
     "Transaction",
 ]

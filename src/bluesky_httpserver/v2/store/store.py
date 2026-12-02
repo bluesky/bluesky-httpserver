@@ -2,8 +2,8 @@
 
 Every successful change is one SQLite transaction holding the domain change and its events. Every change of the
 queue, its operations, executions or attempts bumps ``queue_revision`` exactly once and stamps its events with the
-new revision. Changes of control, and changes of proposals other than approval, stamp theirs with the current
-revision. A rejected change writes nothing.
+new revision. Changes of control and of access, and changes of proposals other than approval, stamp theirs with
+the current revision. A rejected change writes nothing.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from typing import Any, Literal, TypeVar
 import aiosqlite
 
 from .errors import (
+    AlreadySuspended,
     AttemptNotFound,
     AttemptNotLive,
     ControlHeld,
@@ -41,9 +42,11 @@ from .errors import (
     ProposalNotFound,
     ProposalNotPending,
     QueueEmpty,
+    SelfSuspension,
     StaleProposal,
     StaleRevision,
     StoreError,
+    SuspensionNotFound,
 )
 from .files import applied_version, check_application_id, lock_store, store_paths
 from .migrations import APPLICATION_ID, MIGRATIONS, Migration
@@ -66,6 +69,8 @@ from .records import (
     QueueExecutionState,
     QueueSnapshot,
     StoredResponse,
+    SuspensionKind,
+    SuspensionRecord,
 )
 
 T = TypeVar("T")
@@ -174,6 +179,17 @@ def _row_to_control(row: sqlite3.Row) -> ControlRecord:
         control_uid=row["control_uid"],
         holder=row["holder"],
         acquired_at=row["acquired_at"],
+    )
+
+
+def _row_to_suspension(row: sqlite3.Row) -> SuspensionRecord:
+    return SuspensionRecord(
+        kind=SuspensionKind(row["kind"]),
+        subject=row["subject"],
+        note=row["note"],
+        suspended_by=row["suspended_by"],
+        suspended_via=row["suspended_via"],
+        suspended_at=row["suspended_at"],
     )
 
 
@@ -651,6 +667,36 @@ class ReadTransaction:
             (state.value, limit),
         )
         return [_row_to_proposal(row) for row in rows]
+
+    async def suspensions(self) -> list[SuspensionRecord]:
+        """Return every suspension, oldest first."""
+        self._require_active()
+        rows = await _fetchall(self._conn, "SELECT * FROM suspensions ORDER BY suspended_at, kind, subject")
+        return [_row_to_suspension(row) for row in rows]
+
+    async def suspension_of(self, principal: str, client_id: str) -> SuspensionRecord | None:
+        """Return the suspension that refuses ``principal`` acting through ``client_id``, if any.
+
+        Parameters
+        ----------
+        principal : str
+            The caller's identity.
+        client_id : str
+            The client application it acts through.
+
+        Returns
+        -------
+        SuspensionRecord or None
+            The identity's suspension if it has one, else the client's; None if neither is suspended.
+        """
+        self._require_active()
+        row = await _fetchone(
+            self._conn,
+            "SELECT * FROM suspensions WHERE (kind='principal' AND subject=?) OR (kind='client' AND subject=?)"
+            " ORDER BY kind DESC LIMIT 1",
+            (principal, client_id),
+        )
+        return None if row is None else _row_to_suspension(row)
 
     async def queue_execution(self, queue_execution_uid: str) -> QueueExecutionRecord:
         """Return one queue execution in any state.
@@ -1147,6 +1193,101 @@ class Transaction(ReadTransaction):
             client_id=client_id,
         )
         return record
+
+    async def suspend(
+        self, *, principal: str, client_id: str, kind: SuspensionKind, subject: str, note: str
+    ) -> SuspensionRecord:
+        """Refuse every request of an identity or through a client application until the suspension is lifted.
+
+        Whether ``principal`` may suspend is for the caller to decide. Control and pending proposals stay as they
+        are.
+
+        Parameters
+        ----------
+        principal : str
+            Principal suspending.
+        client_id : str
+            Client application the principal acts through.
+        kind : SuspensionKind
+            Whether ``subject`` is an identity or a client application.
+        subject : str
+            The principal or client application to suspend.
+        note : str
+            Why; recorded in the suspension and its event.
+
+        Returns
+        -------
+        SuspensionRecord
+
+        Raises
+        ------
+        ValueError
+            ``note`` is blank.
+        SelfSuspension
+            ``subject`` is ``principal`` itself, or the client it acts through.
+        AlreadySuspended
+            ``subject`` is already suspended.
+        """
+        self._require_active()
+        if not note.strip():
+            raise ValueError("suspension note must not be blank")
+        if (kind, subject) in ((SuspensionKind.PRINCIPAL, principal), (SuspensionKind.CLIENT, client_id)):
+            # Suspending oneself would lock out the only administrator who could lift it.
+            raise SelfSuspension()
+        existing = await _fetchone(
+            self._conn, "SELECT 1 FROM suspensions WHERE kind=? AND subject=?", (kind.value, subject)
+        )
+        if existing is not None:
+            raise AlreadySuspended(kind, subject)
+        record = SuspensionRecord(kind, subject, note, principal, client_id, self._now)
+        await self._conn.execute(
+            "INSERT INTO suspensions(kind, subject, note, suspended_by, suspended_via, suspended_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (kind.value, subject, note, principal, client_id, self._now),
+        )
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.ACCESS_SUSPENDED,
+            await self._revision(),
+            {"kind": kind.value, "subject": subject, "note": note},
+            client_id=client_id,
+        )
+        return record
+
+    async def lift_suspension(self, *, principal: str, client_id: str, kind: SuspensionKind, subject: str) -> None:
+        """Accept requests of a suspended identity or client application again.
+
+        Parameters
+        ----------
+        principal : str
+            Principal lifting the suspension.
+        client_id : str
+            Client application the principal acts through.
+        kind : SuspensionKind
+            Whether ``subject`` is an identity or a client application.
+        subject : str
+            The suspended principal or client application.
+
+        Raises
+        ------
+        SuspensionNotFound
+            ``subject`` is not suspended.
+        """
+        self._require_active()
+        cursor = await self._conn.execute(
+            "DELETE FROM suspensions WHERE kind=? AND subject=?", (kind.value, subject)
+        )
+        if cursor.rowcount == 0:
+            raise SuspensionNotFound(kind, subject)
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.ACCESS_RESTORED,
+            await self._revision(),
+            {"kind": kind.value, "subject": subject},
+            client_id=client_id,
+        )
 
     async def propose(
         self, *, principal: str, client_id: str, note: str, operations: Sequence[ProposedOperation]
