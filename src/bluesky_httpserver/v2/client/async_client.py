@@ -852,10 +852,11 @@ class AsyncQueueServerClient:
         operation_version: str,
         parameters: Mapping[str, Any],
         *,
+        position: int | None = None,
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> Operation:
-        """Append an operation to the end of the queue. Needs the Operate role and control.
+        """Add an operation to the queue, at its end or at ``position``. Needs the Operate role and control.
 
         ``parameters`` are checked against the catalog before anything is sent. An operation submitted while a
         queue execution is running runs in it.
@@ -866,6 +867,8 @@ class AsyncQueueServerClient:
             The catalog operation to run.
         parameters : mapping
             Its arguments; must match the operation's ``parameters_schema`` and devices.
+        position : int, optional
+            Queue index to insert at, 0 for the front; appends if not given.
         revision : int, optional
             Queue revision the edit is based on; defaults to `revision`.
         idempotency_key : str, optional
@@ -884,21 +887,83 @@ class AsyncQueueServerClient:
             ``parameters`` do not match the operation; nothing was sent.
         StaleRevision
             The queue changed after ``revision``; nothing was written.
+        ApiError
+            Code ``invalid_position`` if ``position`` is beyond the end of the queue.
         """
         revision = self._if_match(revision)
         await self._checked(operation_id, operation_version, parameters)
+        body: dict[str, Any] = {
+            "operation_id": operation_id,
+            "operation_version": operation_version,
+            "parameters": dict(parameters),
+        }
+        if position is not None:
+            body["position"] = position
         response = await self._mutate(
-            "POST",
-            f"{_API}/operations",
-            json={
-                "operation_id": operation_id,
-                "operation_version": operation_version,
-                "parameters": dict(parameters),
-            },
-            revision=revision,
-            idempotency_key=idempotency_key,
+            "POST", f"{_API}/operations", json=body, revision=revision, idempotency_key=idempotency_key
         )
         return Operation.model_validate_json(response.content)
+
+    async def submit_many(
+        self,
+        operations: Sequence[tuple[str, str, Mapping[str, Any]]],
+        *,
+        position: int | None = None,
+        revision: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> list[Operation]:
+        """Add several operations to the queue in one edit, in order, at its end or from ``position`` on. Needs
+        the Operate role and control.
+
+        Each operation is checked against the catalog before anything is sent; the server adds all of them or
+        none.
+
+        Parameters
+        ----------
+        operations : sequence of tuple
+            ``(operation_id, operation_version, parameters)`` of each operation, in the order they should run.
+        position : int, optional
+            Queue index to insert the first at, 0 for the front; appends if not given.
+        revision : int, optional
+            Queue revision the edit is based on; defaults to `revision`.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        list of Operation
+            The queued operations, in order.
+
+        Raises
+        ------
+        UnknownOperation
+            An operation is not in the catalog.
+        InvalidParameters
+            An operation's parameters do not match it; nothing was sent.
+        StaleRevision
+            The queue changed after ``revision``; nothing was written.
+        ApiError
+            Code ``invalid_position`` if ``position`` is beyond the end of the queue.
+        """
+        revision = self._if_match(revision)
+        for operation_id, operation_version, parameters in operations:
+            await self._checked(operation_id, operation_version, parameters)
+        body: dict[str, Any] = {
+            "operations": [
+                {
+                    "operation_id": operation_id,
+                    "operation_version": operation_version,
+                    "parameters": dict(parameters),
+                }
+                for operation_id, operation_version, parameters in operations
+            ]
+        }
+        if position is not None:
+            body["position"] = position
+        response = await self._mutate(
+            "POST", f"{_API}/operations/batch", json=body, revision=revision, idempotency_key=idempotency_key
+        )
+        return [Operation.model_validate(operation) for operation in response.json()["operations"]]
 
     async def replace(
         self,
@@ -992,6 +1057,70 @@ class AsyncQueueServerClient:
             idempotency_key=idempotency_key,
         )
         return Operation.model_validate_json(response.content)
+
+    async def cancel_many(
+        self, operation_uids: Sequence[str], *, revision: int | None = None, idempotency_key: str | None = None
+    ) -> list[Operation]:
+        """Remove several queued operations from the queue in one edit; each becomes ``cancelled``. Needs the
+        Operate role and control.
+
+        If any is not queued, none is cancelled.
+
+        Parameters
+        ----------
+        operation_uids : sequence of str
+            The queued operations, each once.
+        revision : int, optional
+            Queue revision the edit is based on; defaults to `revision`.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        list of Operation
+            The cancelled operations, in the order named.
+
+        Raises
+        ------
+        StaleRevision
+            The queue changed after ``revision``; nothing was written.
+        ApiError
+            Code ``operation_not_queued`` if an operation is no longer queued, or ``not_found`` if one does not
+            exist.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/operations/cancel",
+            json={"operation_uids": list(operation_uids)},
+            revision=self._if_match(revision),
+            idempotency_key=idempotency_key,
+        )
+        return [Operation.model_validate(operation) for operation in response.json()["operations"]]
+
+    async def clear_queue(self, *, revision: int | None = None, idempotency_key: str | None = None) -> Queue:
+        """Cancel every queued operation in one edit. Needs the Operate role and control.
+
+        Parameters
+        ----------
+        revision : int, optional
+            Queue revision the edit is based on; defaults to `revision`.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Queue
+            The empty queue; at the same revision if nothing was queued.
+
+        Raises
+        ------
+        StaleRevision
+            The queue changed after ``revision``; nothing was written.
+        """
+        response = await self._mutate(
+            "POST", f"{_API}/queue/clear", revision=self._if_match(revision), idempotency_key=idempotency_key
+        )
+        return Queue.model_validate_json(response.content)
 
     async def reorder(
         self, operation_uids: Sequence[str], *, revision: int | None = None, idempotency_key: str | None = None

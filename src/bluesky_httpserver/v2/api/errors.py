@@ -34,6 +34,7 @@ from ..store import (
     ExecutionNotFound,
     ExecutionNotRunning,
     IdempotencyConflict,
+    InvalidPosition,
     InvalidReorder,
     NotBlocked,
     NotProposer,
@@ -124,6 +125,7 @@ ERRORS: dict[str, ErrorCode] = {
         " the current version. Re-read it before deciding again.",
     ),
     "invalid_reorder": ErrorCode(422, "`operation_uids` does not name every queued operation exactly once."),
+    "invalid_position": ErrorCode(422, "`position` is beyond the end of the queue; nothing was written."),
     "unknown_operation": ErrorCode(
         422, "`operation_id` and `operation_version` do not name an operation in `GET /api/v2/catalog`."
     ),
@@ -228,6 +230,7 @@ _CODES: dict[type[Exception], str] = {
     ProposalNotPending: "proposal_not_pending",
     OperationNotPending: "operation_not_queued",
     InvalidReorder: "invalid_reorder",
+    InvalidPosition: "invalid_position",
     ExecutionActive: "execution_active",
     ExecutionNotRunning: "execution_not_running",
     DispatchBlocked: "dispatch_blocked",

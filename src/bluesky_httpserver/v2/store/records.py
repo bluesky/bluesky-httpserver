@@ -327,8 +327,8 @@ class QueueSnapshot:
 
 
 @dataclass(frozen=True)
-class ProposedOperation:
-    """One operation of a proposal, validated against the catalog when proposed.
+class OperationSpec:
+    """An operation to run and the descriptor its parameters were validated against.
 
     Attributes
     ----------
@@ -362,7 +362,7 @@ class ProposalRecord:
         Where it is in its lifecycle.
     note : str
         Why the work is proposed.
-    operations : tuple of ProposedOperation
+    operations : tuple of OperationSpec
         The operations to add to the queue, in order.
     proposed_by : str
         Who proposed it.
@@ -386,7 +386,7 @@ class ProposalRecord:
     version: int
     state: ProposalState
     note: str
-    operations: tuple[ProposedOperation, ...]
+    operations: tuple[OperationSpec, ...]
     proposed_by: str
     proposed_via: str
     created_at: int

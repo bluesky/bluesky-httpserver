@@ -184,6 +184,10 @@ async def test_queue_edits_track_the_revision(live: LiveController):
         assert editor.revision == 2
         await editor.cancel(first.operation_uid)
         assert editor.revision == 3
+        added = await editor.submit_many([("demo.count", "1", {"num": n}) for n in (4, 5)], position=0)
+        assert ([o.parameters["num"] for o in added], editor.revision) == ([4, 5], 4)
+        cleared = await editor.clear_queue()
+        assert (cleared.revision, cleared.operations, editor.revision) == (5, [], 5)
 
         with pytest.raises(StaleRevision):
             await editor.submit("demo.count", "1", {"num": 3}, revision=1)
@@ -487,6 +491,9 @@ async def test_an_edit_without_a_read_is_refused_before_sending(live: LiveContro
             client.replace("op", "demo.count", "1", {"num": 1}),
             client.cancel("op"),
             client.reorder([]),
+            client.submit_many([("demo.count", "1", {"num": 1})]),
+            client.cancel_many(["op"]),
+            client.clear_queue(),
             client.start_execution(),
             client.stop_after_current("execution"),
             client.acknowledge_recovery("checked"),

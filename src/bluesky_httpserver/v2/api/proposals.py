@@ -9,18 +9,15 @@ mutation's transaction, after any replay; approval validates them again, after e
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Annotated, Any, Protocol
+from typing import Annotated
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 
-from ..catalog import Catalog, InvalidParameters
-from ..store import ProposalState, ProposedOperation, StoredResponse, Transaction
+from ..store import ProposalState, StoredResponse, Transaction
 from .dependencies import OperatePrincipal, ProposePrincipal, ReadPrincipal, ServicesDep
 from .errors import error_responses, queue_etag
 from .models import (
-    OperationSubmission,
     ProposalList,
     ProposalRejection,
     ProposalRevision,
@@ -36,58 +33,12 @@ from .preconditions import (
     require_idempotency_key,
     run_idempotent,
 )
+from .validation import descriptor_shas, operation_specs
 
 router = APIRouter(tags=["proposals"])
 
 _CATALOG_ERRORS = ("unknown_operation", "invalid_parameters", "catalog_unavailable")
 _DECISION_ERRORS = ("not_found", "proposal_not_pending", "stale_proposal")
-
-
-class _Operation(Protocol):
-    @property
-    def operation_id(self) -> str: ...
-
-    @property
-    def operation_version(self) -> str: ...
-
-    @property
-    def parameters(self) -> Mapping[str, Any]: ...
-
-
-def _descriptor_shas(catalog: Catalog, operations: Sequence[_Operation]) -> list[str]:
-    """Validate each operation against ``catalog``; return the hash of each one's descriptor, in order.
-
-    Raises
-    ------
-    UnknownOperation
-        The first operation that is not in the catalog.
-    InvalidParameters
-        Every parameter problem of every operation, each with its path in the request body, e.g.
-        ``$.operations[1].parameters.num``.
-    """
-    shas: list[str] = []
-    errors: list[dict[str, str]] = []
-    for index, operation in enumerate(operations):
-        try:
-            descriptor = catalog.validate(
-                operation.operation_id, operation.operation_version, operation.parameters
-            )
-        except InvalidParameters as exc:
-            prefix = f"$.operations[{index}].parameters"
-            errors.extend({**error, "path": prefix + error["path"][1:]} for error in exc.errors)
-        else:
-            shas.append(descriptor.sha256)
-    if errors:
-        raise InvalidParameters(errors)
-    return shas
-
-
-def _proposed(catalog: Catalog, operations: Sequence[OperationSubmission]) -> list[ProposedOperation]:
-    shas = _descriptor_shas(catalog, operations)
-    return [
-        ProposedOperation(operation.operation_id, operation.operation_version, operation.parameters, sha)
-        for operation, sha in zip(operations, shas, strict=True)
-    ]
 
 
 def _stored(view: ProposalView, status_code: int = 200) -> StoredResponse:
@@ -135,7 +86,7 @@ async def propose(
     key = require_idempotency_key(request)
 
     async def action(tx: Transaction) -> StoredResponse:
-        operations = _proposed(services.worker.catalog(), body.operations)
+        operations = operation_specs(services.worker.catalog(), body.operations)
         record = await tx.propose(
             principal=principal.id, client_id=principal.client_id, note=body.note, operations=operations
         )
@@ -167,7 +118,7 @@ async def revise_proposal(
     key = require_idempotency_key(request)
 
     async def action(tx: Transaction) -> StoredResponse:
-        operations = _proposed(services.worker.catalog(), body.operations)
+        operations = operation_specs(services.worker.catalog(), body.operations)
         record = await tx.revise_proposal(
             principal=principal.id,
             client_id=principal.client_id,
@@ -273,7 +224,7 @@ async def approve_proposal(
             expected_revision=revision,
             proposal_uid=proposal_uid,
             version=body.version,
-            validate=lambda operations: _descriptor_shas(services.worker.catalog(), operations),
+            validate=lambda operations: descriptor_shas(services.worker.catalog(), operations),
         )
         view = ProposalView.from_record(record)
         return StoredResponse(200, view.model_dump(mode="json"), queue_etag(new_revision))

@@ -307,13 +307,34 @@ class QueueServerClient:
         operation_version: str,
         parameters: Mapping[str, Any],
         *,
+        position: int | None = None,
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> Operation:
         """Blocking `AsyncQueueServerClient.submit`."""
         return self._run(
             self._client.submit(
-                operation_id, operation_version, parameters, revision=revision, idempotency_key=idempotency_key
+                operation_id,
+                operation_version,
+                parameters,
+                position=position,
+                revision=revision,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    def submit_many(
+        self,
+        operations: Sequence[tuple[str, str, Mapping[str, Any]]],
+        *,
+        position: int | None = None,
+        revision: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> list[Operation]:
+        """Blocking `AsyncQueueServerClient.submit_many`."""
+        return self._run(
+            self._client.submit_many(
+                operations, position=position, revision=revision, idempotency_key=idempotency_key
             )
         )
 
@@ -344,6 +365,18 @@ class QueueServerClient:
     ) -> Operation:
         """Blocking `AsyncQueueServerClient.cancel`."""
         return self._run(self._client.cancel(operation_uid, revision=revision, idempotency_key=idempotency_key))
+
+    def cancel_many(
+        self, operation_uids: Sequence[str], *, revision: int | None = None, idempotency_key: str | None = None
+    ) -> list[Operation]:
+        """Blocking `AsyncQueueServerClient.cancel_many`."""
+        return self._run(
+            self._client.cancel_many(operation_uids, revision=revision, idempotency_key=idempotency_key)
+        )
+
+    def clear_queue(self, *, revision: int | None = None, idempotency_key: str | None = None) -> Queue:
+        """Blocking `AsyncQueueServerClient.clear_queue`."""
+        return self._run(self._client.clear_queue(revision=revision, idempotency_key=idempotency_key))
 
     def reorder(
         self, operation_uids: Sequence[str], *, revision: int | None = None, idempotency_key: str | None = None

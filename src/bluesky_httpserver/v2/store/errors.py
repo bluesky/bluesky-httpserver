@@ -67,6 +67,13 @@ class InvalidReorder(StoreError):
         super().__init__("reorder must name every queued operation exactly once")
 
 
+class InvalidPosition(StoreError):
+    def __init__(self, position: int, queue_length: int):
+        self.position = position
+        self.queue_length = queue_length
+        super().__init__(f"position {position} is beyond the end of the queue of {queue_length} operations")
+
+
 class IdempotencyConflict(StoreError):
     def __init__(self) -> None:
         super().__init__("idempotency key was already used for a different request")

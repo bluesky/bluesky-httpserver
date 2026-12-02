@@ -31,6 +31,9 @@ from .models import (
     ActiveExecutionView,
     AttemptView,
     CatalogView,
+    OperationBatch,
+    OperationCancellation,
+    OperationInsertion,
     OperationList,
     OperationSubmission,
     OperationView,
@@ -50,10 +53,20 @@ from .preconditions import (
     run_idempotent,
     tagged_responses,
 )
+from .validation import operation_specs
 
 T = TypeVar("T")
 
 router = APIRouter()
+
+# Errors of a submission, besides those of every queue edit.
+_SUBMISSION_ERRORS = (
+    "invalid_request",
+    "unknown_operation",
+    "invalid_parameters",
+    "catalog_unavailable",
+    "invalid_position",
+)
 
 
 async def _read_with_revision(store: Store, read: Callable[[ReadTransaction], Awaitable[T]]) -> tuple[T, int]:
@@ -120,6 +133,30 @@ async def reorder_queue(
     return await run_idempotent(request, services, principal, key=key, body=body, revision=revision, action=action)
 
 
+@router.post(
+    "/queue/clear",
+    tags=["queue"],
+    response_model=QueueView,
+    responses=queue_edit_responses(200),
+    openapi_extra=mutation_headers(if_match=True),
+)
+async def clear_queue(request: Request, services: ServicesDep, principal: OperatePrincipal) -> JSONResponse:
+    """Cancel every queued operation in one edit. Needs the Operate role and control.
+
+    Each becomes `cancelled`. With nothing queued, nothing changes and the current revision is returned.
+    """
+    key = require_idempotency_key(request)
+    revision = expected_revision(request)
+
+    async def action(tx: Transaction) -> StoredResponse:
+        snapshot = await tx.clear_queue(
+            principal=principal.id, client_id=principal.client_id, expected_revision=revision
+        )
+        return _stored(200, QueueView.from_snapshot(snapshot), snapshot.revision)
+
+    return await run_idempotent(request, services, principal, key=key, body=None, revision=revision, action=action)
+
+
 @router.get(
     "/operations",
     tags=["queue"],
@@ -169,15 +206,13 @@ async def get_operation(operation_uid: str, services: ServicesDep, principal: Re
     tags=["queue"],
     response_model=OperationView,
     status_code=201,
-    responses=queue_edit_responses(
-        201, "invalid_request", "unknown_operation", "invalid_parameters", "catalog_unavailable"
-    ),
+    responses=queue_edit_responses(201, *_SUBMISSION_ERRORS),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def submit_operation(
-    request: Request, body: OperationSubmission, services: ServicesDep, principal: OperatePrincipal
+    request: Request, body: OperationInsertion, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Append an operation to the end of the queue. Needs the Operate role and control.
+    """Add an operation to the queue, at its end or at `position`. Needs the Operate role and control.
 
     `parameters` are validated against the operation's `parameters_schema` from `GET /api/v2/catalog`; if they
     do not match, nothing is written. An operation submitted while a queue execution is running runs in it.
@@ -195,8 +230,75 @@ async def submit_operation(
             operation_version=body.operation_version,
             parameters=body.parameters,
             descriptor_sha256=descriptor.sha256,
+            position=body.position,
         )
         return _stored(201, OperationView.from_record(record), new_revision)
+
+    return await run_idempotent(request, services, principal, key=key, body=body, revision=revision, action=action)
+
+
+@router.post(
+    "/operations/batch",
+    tags=["queue"],
+    response_model=OperationList,
+    status_code=201,
+    responses=queue_edit_responses(201, *_SUBMISSION_ERRORS),
+    openapi_extra=mutation_headers(if_match=True),
+)
+async def submit_operations(
+    request: Request, body: OperationBatch, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Add several operations to the queue in one edit, in order, at its end or from `position` on. Needs the
+    Operate role and control.
+
+    Every operation is validated as for `POST /api/v2/operations`; if any does not match, nothing is written and
+    `details.errors` gives each problem's path, e.g. `$.operations[1].parameters.num`.
+    """
+    key = require_idempotency_key(request)
+    revision = expected_revision(request)
+
+    async def action(tx: Transaction) -> StoredResponse:
+        operations = operation_specs(services.worker.catalog(), body.operations)
+        records, new_revision = await tx.submit_many(
+            principal=principal.id,
+            client_id=principal.client_id,
+            expected_revision=revision,
+            operations=operations,
+            position=body.position,
+        )
+        view = OperationList(operations=[OperationView.from_record(record) for record in records])
+        return _stored(201, view, new_revision)
+
+    return await run_idempotent(request, services, principal, key=key, body=body, revision=revision, action=action)
+
+
+@router.post(
+    "/operations/cancel",
+    tags=["queue"],
+    response_model=OperationList,
+    responses=queue_edit_responses(200, "invalid_request", "not_found", "operation_not_queued"),
+    openapi_extra=mutation_headers(if_match=True),
+)
+async def cancel_operations(
+    request: Request, body: OperationCancellation, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Cancel several queued operations in one edit; each becomes `cancelled`. Needs the Operate role and
+    control.
+
+    If any is not queued, none is cancelled.
+    """
+    key = require_idempotency_key(request)
+    revision = expected_revision(request)
+
+    async def action(tx: Transaction) -> StoredResponse:
+        records, new_revision = await tx.cancel_many(
+            principal=principal.id,
+            client_id=principal.client_id,
+            expected_revision=revision,
+            operation_uids=body.operation_uids,
+        )
+        view = OperationList(operations=[OperationView.from_record(record) for record in records])
+        return _stored(200, view, new_revision)
 
     return await run_idempotent(request, services, principal, key=key, body=body, revision=revision, action=action)
 

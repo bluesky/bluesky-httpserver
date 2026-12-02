@@ -4,11 +4,11 @@ from bluesky_httpserver.v2.store import (
     ControlRequired,
     EventType,
     NotProposer,
+    OperationSpec,
     OperationState,
     ProposalNotFound,
     ProposalNotPending,
     ProposalState,
-    ProposedOperation,
     StaleProposal,
     StaleRevision,
 )
@@ -25,7 +25,7 @@ from .conftest import (
     submit,
 )
 
-COUNT_3 = ProposedOperation("demo.count", "1", {"num": 3}, "0" * 64)
+COUNT_3 = OperationSpec("demo.count", "1", {"num": 3}, "0" * 64)
 
 
 async def revise(store, proposal_uid, version, *, principal="bob", note="better", operations=(COUNT_3,)):

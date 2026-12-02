@@ -64,6 +64,9 @@ Nothing runs unless an operator approved it.
 3. `GET /api/v2/queue` returns the queue, and its revision as the `ETag` header, e.g. `"qrev-7"`. With control,
    `POST /api/v2/operations` adds an operation directly, and `PUT` and `DELETE /api/v2/operations/{uid}` and
    `POST /api/v2/queue/reorder` edit the queue; each takes `If-Match` and returns the new revision as `ETag`.
+   `POST /api/v2/operations/batch` adds several operations in one edit, and `position` (0 for the front) on it or
+   on `POST /api/v2/operations` inserts them instead of appending. `POST /api/v2/operations/cancel` cancels
+   several, and `POST /api/v2/queue/clear` cancels every queued operation.
 4. `POST /api/v2/queue-executions` runs the queue in order; operations added while it runs, by approval or
    directly, run in their turn.
 5. `GET /api/v2/events`, or the server-sent event stream `GET /api/v2/events/stream`, reports progress.

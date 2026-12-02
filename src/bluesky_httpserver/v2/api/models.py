@@ -24,10 +24,10 @@ from ..store import (
     EventType,
     FailurePolicy,
     OperationRecord,
+    OperationSpec,
     OperationState,
     ProposalRecord,
     ProposalState,
-    ProposedOperation,
     QueueExecutionRecord,
     QueueExecutionState,
     QueueSnapshot,
@@ -37,8 +37,8 @@ from ..store import (
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
-MAX_PROPOSAL_OPERATIONS = 100
-"""Most operations one proposal may hold."""
+MAX_BATCH_OPERATIONS = 100
+"""Most operations one batch or proposal may hold."""
 
 
 def utc(microseconds: int) -> datetime:
@@ -50,6 +50,12 @@ def _not_blank(value: str) -> str:
     if not value.strip():
         raise ValueError("must not be blank")
     return value
+
+
+def _unique(values: list[str]) -> list[str]:
+    if len(set(values)) != len(values):
+        raise ValueError("must not repeat an operation")
+    return values
 
 
 _Note = Annotated[str, Field(min_length=1, max_length=1000), AfterValidator(_not_blank)]
@@ -118,6 +124,29 @@ class OperationSubmission(_RequestBody):
     """Arguments; must match the operation's `parameters_schema`. NaN and infinite numbers are refused."""
 
 
+class OperationInsertion(OperationSubmission):
+    """An operation to queue, at the end or at a position."""
+
+    position: int | None = Field(default=None, ge=0)
+    """Queue index to insert at, 0 for the front; null appends."""
+
+
+class OperationBatch(_RequestBody):
+    """Operations to queue in one edit."""
+
+    operations: list[OperationSubmission] = Field(min_length=1, max_length=MAX_BATCH_OPERATIONS)
+    """In the order they should run; each must match the catalog."""
+    position: int | None = Field(default=None, ge=0)
+    """Queue index to insert the first at, 0 for the front; null appends."""
+
+
+class OperationCancellation(_RequestBody):
+    """Queued operations to cancel in one edit."""
+
+    operation_uids: Annotated[list[str], Field(min_length=1, max_length=1000), AfterValidator(_unique)]
+    """Queued operations, each once; if any is not queued, none is cancelled."""
+
+
 class ReorderRequest(_RequestBody):
     """A new order for the queue."""
 
@@ -137,7 +166,7 @@ class ProposalSubmission(_RequestBody):
 
     note: _Note
     """Why the work is proposed; shown to the operator who decides."""
-    operations: list[OperationSubmission] = Field(min_length=1, max_length=MAX_PROPOSAL_OPERATIONS)
+    operations: list[OperationSubmission] = Field(min_length=1, max_length=MAX_BATCH_OPERATIONS)
     """Operations to append to the queue if approved, first to run first; each must match the catalog."""
 
 
@@ -212,10 +241,10 @@ class OperationView(_Model):
 
 
 class OperationList(_Model):
-    """Operations, newest first."""
+    """Several operations."""
 
     operations: list[OperationView]
-    """The operations; empty when there are none."""
+    """The operations: newest first when listed, in the order given when added or cancelled."""
 
 
 class QueueView(_Model):
@@ -248,7 +277,7 @@ class ProposedOperationView(_Model):
     validates them again against the current catalog."""
 
     @classmethod
-    def from_record(cls, record: ProposedOperation) -> ProposedOperationView:
+    def from_record(cls, record: OperationSpec) -> ProposedOperationView:
         return cls(
             operation_id=record.operation_id,
             operation_version=record.operation_version,

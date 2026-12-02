@@ -33,6 +33,7 @@ from .errors import (
     ExecutionNotRunning,
     IdempotencyConflict,
     InvalidAttemptTransition,
+    InvalidPosition,
     InvalidReorder,
     MigrationRequired,
     NotBlocked,
@@ -61,10 +62,10 @@ from .records import (
     IdempotencyScope,
     IdempotentResult,
     OperationRecord,
+    OperationSpec,
     OperationState,
     ProposalRecord,
     ProposalState,
-    ProposedOperation,
     QueueExecutionRecord,
     QueueExecutionState,
     QueueSnapshot,
@@ -169,7 +170,7 @@ def _row_to_proposal(row: sqlite3.Row) -> ProposalRecord:
         version=row["version"],
         state=ProposalState(row["state"]),
         note=row["note"],
-        operations=tuple(ProposedOperation(**operation) for operation in json.loads(row["operations_json"])),
+        operations=tuple(OperationSpec(**operation) for operation in json.loads(row["operations_json"])),
         proposed_by=row["proposed_by"],
         proposed_via=row["proposed_via"],
         created_at=row["created_at"],
@@ -882,8 +883,9 @@ class Transaction(ReadTransaction):
         operation_version: str,
         parameters: Mapping[str, Any],
         descriptor_sha256: str,
+        position: int | None = None,
     ) -> tuple[OperationRecord, int]:
-        """Append a new operation to the end of the queue.
+        """Add a new operation to the queue, at its end or at ``position``.
 
         Parameters
         ----------
@@ -901,6 +903,8 @@ class Transaction(ReadTransaction):
             JSON-serializable operation parameters.
         descriptor_sha256 : str
             Hash of the operation descriptor.
+        position : int or None, optional
+            Queue index to insert at, 0 for the front; None appends.
 
         Returns
         -------
@@ -915,30 +919,91 @@ class Transaction(ReadTransaction):
             ``principal`` does not hold control.
         StaleRevision
             ``expected_revision`` is not the current revision.
+        InvalidPosition
+            ``position`` is beyond the end of the queue.
+        """
+        operation = OperationSpec(operation_id, operation_version, dict(parameters), descriptor_sha256)
+        (record,), revision = await self.submit_many(
+            principal=principal,
+            client_id=client_id,
+            expected_revision=expected_revision,
+            operations=[operation],
+            position=position,
+        )
+        return record, revision
+
+    async def submit_many(
+        self,
+        *,
+        principal: str,
+        client_id: str,
+        expected_revision: int,
+        operations: Sequence[OperationSpec],
+        position: int | None = None,
+    ) -> tuple[list[OperationRecord], int]:
+        """Add new operations to the queue in one edit, in order, at its end or from ``position`` on.
+
+        Parameters
+        ----------
+        principal : str
+            Principal making the edit.
+        client_id : str
+            Client application the principal acts through.
+        expected_revision : int
+            Queue revision the edit is based on.
+        operations : sequence of OperationSpec
+            Operations validated against the catalog, in the order they should run.
+        position : int or None, optional
+            Queue index the first operation is inserted at, 0 for the front; None appends.
+
+        Returns
+        -------
+        records : list of OperationRecord
+            The new operations, in order.
+        revision : int
+            The new queue revision.
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        StaleRevision
+            ``expected_revision`` is not the current revision.
+        InvalidPosition
+            ``position`` is beyond the end of the queue.
         """
         self._require_active()
         await self._require_control(principal)
         await self._check_revision(expected_revision)
-        record = await self._insert_operation(
-            principal, client_id, operation_id, operation_version, parameters, descriptor_sha256
-        )
-        await self._conn.execute(
-            "INSERT INTO queue_entries(operation_uid, position)"
-            " VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM queue_entries))",
-            (record.operation_uid,),
-        )
+        records = [
+            await self._insert_operation(
+                principal,
+                client_id,
+                operation.operation_id,
+                operation.operation_version,
+                operation.parameters,
+                operation.descriptor_sha256,
+            )
+            for operation in operations
+        ]
+        await self._place([record.operation_uid for record in records], position)
         revision = await self._bump_revision()
-        await self._append_event(
-            ActorKind.PRINCIPAL,
-            principal,
-            EventType.OPERATION_SUBMITTED,
-            revision,
-            _submitted_payload(record),
-            client_id=client_id,
-            operation_uid=record.operation_uid,
-            queue_execution_uid=await self._running_execution_uid(),
-        )
-        return record, revision
+        queue_execution_uid = await self._running_execution_uid()
+        for index, record in enumerate(records):
+            payload = _submitted_payload(record)
+            if position is not None:
+                payload["position"] = position + index
+            await self._append_event(
+                ActorKind.PRINCIPAL,
+                principal,
+                EventType.OPERATION_SUBMITTED,
+                revision,
+                payload,
+                client_id=client_id,
+                operation_uid=record.operation_uid,
+                queue_execution_uid=queue_execution_uid,
+            )
+        return records, revision
 
     async def replace(
         self,
@@ -1064,25 +1129,85 @@ class Transaction(ReadTransaction):
         OperationNotPending
             ``operation_uid`` is not queued.
         """
+        (record,), revision = await self.cancel_many(
+            principal=principal,
+            client_id=client_id,
+            expected_revision=expected_revision,
+            operation_uids=[operation_uid],
+        )
+        return record, revision
+
+    async def cancel_many(
+        self, *, principal: str, client_id: str, expected_revision: int, operation_uids: Sequence[str]
+    ) -> tuple[list[OperationRecord], int]:
+        """Remove queued operations from the queue in one edit and mark them cancelled; all or none.
+
+        Parameters
+        ----------
+        principal : str
+            Principal making the edit.
+        client_id : str
+            Client application the principal acts through.
+        expected_revision : int
+            Queue revision the edit is based on.
+        operation_uids : sequence of str
+            Queued operations to cancel, each once.
+
+        Returns
+        -------
+        records : list of OperationRecord
+            The cancelled operations, in the order named.
+        revision : int
+            The new queue revision.
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        StaleRevision
+            ``expected_revision`` is not the current revision.
+        OperationNotFound
+            An operation does not exist.
+        OperationNotPending
+            An operation is not queued, or is named twice.
+        """
         self._require_active()
         await self._require_control(principal)
         await self._check_revision(expected_revision)
-        await self._pending_operation(operation_uid)
-        await self._conn.execute("DELETE FROM queue_entries WHERE operation_uid=?", (operation_uid,))
-        await self._set_operation_state(operation_uid, OperationState.CANCELLED)
-        revision = await self._bump_revision()
-        await self._append_event(
-            ActorKind.PRINCIPAL,
-            principal,
-            EventType.OPERATION_CANCELLED,
-            revision,
-            {},
-            client_id=client_id,
-            operation_uid=operation_uid,
-        )
-        # Cancelling the last queued operation while nothing runs leaves nothing to claim.
-        await self._end_execution_if_done(ActorKind.PRINCIPAL, principal, revision, client_id=client_id)
-        return await self.operation(operation_uid), revision
+        revision = await self._cancel_queued(principal, client_id, operation_uids)
+        return [await self.operation(uid) for uid in operation_uids], revision
+
+    async def clear_queue(self, *, principal: str, client_id: str, expected_revision: int) -> QueueSnapshot:
+        """Cancel every queued operation in one edit; with nothing queued, change nothing.
+
+        Parameters
+        ----------
+        principal : str
+            Principal making the edit.
+        client_id : str
+            Client application the principal acts through.
+        expected_revision : int
+            Queue revision the edit is based on.
+
+        Returns
+        -------
+        QueueSnapshot
+            The empty queue, at the new revision; at the current one if nothing was queued.
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        StaleRevision
+            ``expected_revision`` is not the current revision.
+        """
+        self._require_active()
+        await self._require_control(principal)
+        await self._check_revision(expected_revision)
+        queued = await self._queued_uids()
+        if queued:
+            await self._cancel_queued(principal, client_id, queued)
+        return await self.queue()
 
     async def reorder(
         self, *, principal: str, client_id: str, expected_revision: int, operation_uids: Sequence[str]
@@ -1349,7 +1474,7 @@ class Transaction(ReadTransaction):
         )
 
     async def propose(
-        self, *, principal: str, client_id: str, note: str, operations: Sequence[ProposedOperation]
+        self, *, principal: str, client_id: str, note: str, operations: Sequence[OperationSpec]
     ) -> ProposalRecord:
         """Propose operations for the queue; they run only once an operator approves the proposal.
 
@@ -1363,7 +1488,7 @@ class Transaction(ReadTransaction):
             Client application the principal acts through.
         note : str
             Why the work is proposed.
-        operations : sequence of ProposedOperation
+        operations : sequence of OperationSpec
             Operations validated against the catalog, in the order they should run.
 
         Returns
@@ -1407,7 +1532,7 @@ class Transaction(ReadTransaction):
         proposal_uid: str,
         version: int,
         note: str,
-        operations: Sequence[ProposedOperation],
+        operations: Sequence[OperationSpec],
     ) -> ProposalRecord:
         """Replace the note and operations of the caller's pending proposal, as its next version.
 
@@ -1568,7 +1693,7 @@ class Transaction(ReadTransaction):
         expected_revision: int,
         proposal_uid: str,
         version: int,
-        validate: Callable[[Sequence[ProposedOperation]], Sequence[str]],
+        validate: Callable[[Sequence[OperationSpec]], Sequence[str]],
     ) -> tuple[ProposalRecord, int]:
         """Approve a pending proposal: append its operations to the end of the queue, in order.
 
@@ -1630,13 +1755,9 @@ class Transaction(ReadTransaction):
                 descriptor_sha256,
                 proposal_uid=proposal_uid,
             )
-            await self._conn.execute(
-                "INSERT INTO queue_entries(operation_uid, position)"
-                " VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM queue_entries))",
-                (operation.operation_uid,),
-            )
             operations.append(operation)
         operation_uids = [operation.operation_uid for operation in operations]
+        await self._place(operation_uids, None)
         await self._conn.execute(
             "UPDATE proposals SET state=?, decided_by=?, decided_via=?, operation_uids_json=?,"
             " updated_at=MAX(?, created_at) WHERE proposal_uid=?",
@@ -2272,6 +2393,48 @@ class Transaction(ReadTransaction):
     async def _queued_uids(self) -> list[str]:
         rows = await _fetchall(self._conn, "SELECT operation_uid FROM queue_entries ORDER BY position")
         return [row["operation_uid"] for row in rows]
+
+    async def _place(self, operation_uids: Sequence[str], position: int | None) -> None:
+        # Puts newly inserted operations in the queue, in order: appended if ``position`` is None, else inserted
+        # from queue index ``position`` on.
+        if position is None:
+            await self._conn.executemany(
+                "INSERT INTO queue_entries(operation_uid, position)"
+                " VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM queue_entries))",
+                [(uid,) for uid in operation_uids],
+            )
+            return
+        current = await self._queued_uids()
+        if position > len(current):
+            raise InvalidPosition(position, len(current))
+        order = [*current[:position], *operation_uids, *current[position:]]
+        await self._conn.execute("DELETE FROM queue_entries")
+        await self._conn.executemany(
+            "INSERT INTO queue_entries(operation_uid, position) VALUES (?, ?)",
+            [(uid, index) for index, uid in enumerate(order)],
+        )
+
+    async def _cancel_queued(self, principal: str, client_id: str, operation_uids: Sequence[str]) -> int:
+        # Cancels queued operations in order, bumping the revision once, and ends the active execution if nothing
+        # is left to run; returns the new revision. Raises if one is not queued, so its transaction writes nothing.
+        for uid in operation_uids:
+            await self._pending_operation(uid)
+            await self._conn.execute("DELETE FROM queue_entries WHERE operation_uid=?", (uid,))
+            await self._set_operation_state(uid, OperationState.CANCELLED)
+        revision = await self._bump_revision()
+        for uid in operation_uids:
+            await self._append_event(
+                ActorKind.PRINCIPAL,
+                principal,
+                EventType.OPERATION_CANCELLED,
+                revision,
+                {},
+                client_id=client_id,
+                operation_uid=uid,
+            )
+        # Cancelling the last queued operation while nothing runs leaves nothing to claim.
+        await self._end_execution_if_done(ActorKind.PRINCIPAL, principal, revision, client_id=client_id)
+        return revision
 
     async def _queue_is_empty(self) -> bool:
         return await _fetchone(self._conn, "SELECT 1 FROM queue_entries LIMIT 1") is None

@@ -163,6 +163,58 @@ async def test_cancel_and_reorder(client):
 
 
 @pytest.mark.asyncio
+async def test_batch_edits(client):
+    a, b = [(await submit(client, revision)).json()["operation_uid"] for revision in range(2)]
+
+    bad = {"operations": [SUBMISSION, {**SUBMISSION, "parameters": {"num": 0}}]}
+    refused = await client.post(
+        f"{OPERATIONS}/batch", json=bad, headers=headers("alice", if_match=2, key=new_key())
+    )
+    assert (refused.status_code, refused.json()["error"]["code"]) == (422, "invalid_parameters")
+    assert [e["path"] for e in refused.json()["error"]["details"]["errors"]] == ["$.operations[1].parameters.num"]
+
+    batch = {"operations": [SUBMISSION, SUBMISSION], "position": 9}
+    beyond = await client.post(
+        f"{OPERATIONS}/batch", json=batch, headers=headers("alice", if_match=2, key=new_key())
+    )
+    assert (beyond.status_code, beyond.json()["error"]["code"]) == (422, "invalid_position")
+    assert operation_uids(await queue(client)) == [a, b]
+
+    added = await client.post(
+        f"{OPERATIONS}/batch", json={**batch, "position": 1}, headers=headers("alice", if_match=2, key=new_key())
+    )
+    assert (added.status_code, added.headers["ETag"]) == (201, '"qrev-3"')
+    c, d = operation_uids(added)
+    assert operation_uids(await queue(client)) == [a, c, d, b]
+
+    repeated = await client.post(
+        f"{OPERATIONS}/cancel",
+        json={"operation_uids": [a, a]},
+        headers=headers("alice", if_match=3, key=new_key()),
+    )
+    assert (repeated.status_code, repeated.json()["error"]["code"]) == (422, "invalid_request")
+    cancelled = await client.post(
+        f"{OPERATIONS}/cancel",
+        json={"operation_uids": [d, a]},
+        headers=headers("alice", if_match=3, key=new_key()),
+    )
+    assert [(o["operation_uid"], o["state"]) for o in cancelled.json()["operations"]] == [
+        (d, "cancelled"),
+        (a, "cancelled"),
+    ]
+    assert cancelled.headers["ETag"] == '"qrev-4"'
+
+    cleared = await client.post("/api/v2/queue/clear", headers=headers("alice", if_match=4, key=new_key()))
+    assert (cleared.status_code, cleared.json(), cleared.headers["ETag"]) == (
+        200,
+        {"revision": 5, "operations": []},
+        '"qrev-5"',
+    )
+    again = await client.post("/api/v2/queue/clear", headers=headers("alice", if_match=5, key=new_key()))
+    assert (again.json(), again.headers["ETag"]) == ({"revision": 5, "operations": []}, '"qrev-5"')
+
+
+@pytest.mark.asyncio
 async def test_list_operations(client, relay, worker):
     a, b, c = [(await submit(client, revision)).json()["operation_uid"] for revision in range(3)]
     await client.delete(f"{OPERATIONS}/{c}", headers=headers("alice", if_match=3, key=new_key()))
