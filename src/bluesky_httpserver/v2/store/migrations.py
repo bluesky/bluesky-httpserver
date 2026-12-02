@@ -144,9 +144,15 @@ _MIGRATION_1 = Migration(
             item_uid TEXT,
             diagnostic TEXT,
             traceback TEXT,
-            safe_stop_requested_at INTEGER CHECK(safe_stop_requested_at IS NULL OR safe_stop_requested_at >= 0),
-            stop_now_requested_at INTEGER CHECK(stop_now_requested_at IS NULL OR stop_now_requested_at >= 0),
-            CHECK(state != 'running' OR item_uid IS NOT NULL)
+            pause_requested TEXT CHECK(pause_requested IS NULL OR pause_requested IN ('deferred', 'immediate')),
+            pause_requested_at INTEGER,
+            resume_requested_at INTEGER,
+            end_requested TEXT CHECK(end_requested IS NULL OR end_requested IN ('stop', 'abort', 'halt')),
+            end_requested_at INTEGER,
+            paused_at INTEGER,
+            CHECK(state != 'running' OR item_uid IS NOT NULL),
+            CHECK((pause_requested IS NULL) = (pause_requested_at IS NULL)),
+            CHECK((end_requested IS NULL) = (end_requested_at IS NULL))
         )
         """,
         """

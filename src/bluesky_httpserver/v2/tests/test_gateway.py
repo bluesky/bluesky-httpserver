@@ -13,9 +13,11 @@ from bluesky_httpserver.v2.relay import HistoryEntry
 from bluesky_httpserver.v2.store import (
     AttemptRecord,
     AttemptState,
+    EndAction,
     EventType,
     FailurePolicy,
     OperationState,
+    PauseOption,
     QueueExecutionRecord,
     QueueExecutionState,
     Store,
@@ -96,6 +98,15 @@ async def acknowledge(store: Store, gateway: WorkerGateway) -> tuple[QueueExecut
             fence=gateway.fence_evidence,
         )
     )
+
+
+async def request_stop(
+    store: Store, attempt_uid: str, option: PauseOption, *, principal: str = "alice"
+) -> AttemptRecord:
+    attempt, _ = await store.write(
+        lambda tx: tx.request_stop(principal=principal, client_id=CLIENT, attempt_uid=attempt_uid, option=option)
+    )
+    return attempt
 
 
 # Faults after which the outcome of the first attempt cannot be proven.
@@ -348,7 +359,7 @@ async def test_safe_stop_pauses_then_aborts(store, relay, gateway):
     _, x = await queue_and_start(store)
     await gateway.step()
     uid = (await only_attempt(store)).attempt_uid
-    await store.write(lambda tx: tx.request_safe_stop(principal="alice", client_id=CLIENT, attempt_uid=uid))
+    await request_stop(store, uid, PauseOption.DEFERRED)
 
     await gateway.step()
     assert "re_pause deferred" in relay.calls
@@ -365,7 +376,7 @@ async def test_stop_now_pauses_at_once_then_aborts(store, relay, gateway):
     (_, second), x = await queue_and_start(store, count=2)
     await gateway.step()
     uid = (await only_attempt(store)).attempt_uid
-    await store.write(lambda tx: tx.request_stop_now(principal="bob", client_id=CLIENT, attempt_uid=uid))
+    await request_stop(store, uid, PauseOption.IMMEDIATE, principal="bob")
 
     await gateway.step()
     assert "re_pause immediate" in relay.calls
@@ -386,13 +397,13 @@ async def test_stop_now_escalates_a_safe_stop_that_has_not_landed(store, relay, 
     await gateway.step()
     uid = (await only_attempt(store)).attempt_uid
     relay.deferred_pause_lands = False
-    await store.write(lambda tx: tx.request_safe_stop(principal="alice", client_id=CLIENT, attempt_uid=uid))
+    await request_stop(store, uid, PauseOption.DEFERRED)
     await gateway.step()
     await gateway.step()
     assert relay.calls.count("re_pause deferred") == 1
     assert (await only_attempt(store)).state is AttemptState.RUNNING
 
-    await store.write(lambda tx: tx.request_stop_now(principal="alice", client_id=CLIENT, attempt_uid=uid))
+    await request_stop(store, uid, PauseOption.IMMEDIATE)
     await gateway.step()
     assert relay.calls.count("re_pause immediate") == 1
     await gateway.step()
@@ -411,7 +422,7 @@ async def test_completion_before_safe_stop_wins_and_the_execution_stops(store, r
     (_, second), x = await queue_and_start(store, count=2)
     await gateway.step()
     uid = (await only_attempt(store)).attempt_uid
-    await store.write(lambda tx: tx.request_safe_stop(principal="alice", client_id=CLIENT, attempt_uid=uid))
+    await request_stop(store, uid, PauseOption.DEFERRED)
     relay.finish_running("completed")
     await gateway.step()
     await gateway.step()
@@ -420,6 +431,80 @@ async def test_completion_before_safe_stop_wins_and_the_execution_stops(store, r
     assert await execution_state(store, x) is QueueExecutionState.STOPPED
     assert await operation_state(store, second) is OperationState.QUEUED
     assert relay.calls.count("item_execute") == 1
+
+
+def manager_commands(relay: FakeRelay) -> list[str]:
+    return [call for call in relay.calls if call.startswith("re_")]
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_pause_then_stop(store, relay, gateway):
+    _, x = await queue_and_start(store)
+    await gateway.step()
+    uid = (await only_attempt(store)).attempt_uid
+
+    await store.write(
+        lambda tx: tx.request_pause(
+            principal="bob", client_id=CLIENT, attempt_uid=uid, option=PauseOption.DEFERRED
+        )
+    )
+    await gateway.step()
+    assert manager_commands(relay) == ["re_pause deferred"]
+    await gateway.step()
+    assert (await only_attempt(store)).paused_at is not None
+    assert (await event_types(store))[-1] is EventType.OPERATION_PAUSED
+    assert gateway.readiness().dispatch == "paused"
+    assert not gateway.readiness().ready
+
+    await store.write(lambda tx: tx.request_resume(principal="alice", client_id=CLIENT, attempt_uid=uid))
+    await gateway.step()
+    assert manager_commands(relay) == ["re_pause deferred", "re_resume"]
+    await gateway.step()
+    resumed = await only_attempt(store)
+    assert (resumed.paused_at, resumed.resume_requested_at, resumed.pause_requested) == (None, None, None)
+    assert (await event_types(store))[-1] is EventType.OPERATION_RESUMED
+    assert gateway.readiness().dispatch == "open"
+
+    # The store's clock has not moved, so this pause is asked for at the same instant as the first one.
+    await store.write(
+        lambda tx: tx.request_pause(
+            principal="bob", client_id=CLIENT, attempt_uid=uid, option=PauseOption.DEFERRED
+        )
+    )
+    await gateway.step()
+    await gateway.step()
+    await store.write(
+        lambda tx: tx.request_end(principal="bob", client_id=CLIENT, attempt_uid=uid, action=EndAction.STOP)
+    )
+    await gateway.step()
+    await gateway.step()
+    assert manager_commands(relay) == ["re_pause deferred", "re_resume", "re_pause deferred", "re_stop"]
+    assert (await only_attempt(store)).state is AttemptState.SUCCEEDED
+    assert await execution_state(store, x) is QueueExecutionState.STOPPED
+    assert gateway.readiness().dispatch == "open"
+
+
+@pytest.mark.asyncio
+async def test_pause_at_once_then_halt(store, relay, gateway):
+    (_, second), x = await queue_and_start(store, count=2)
+    await gateway.step()
+    uid = (await only_attempt(store)).attempt_uid
+    await store.write(
+        lambda tx: tx.request_pause(
+            principal="bob", client_id=CLIENT, attempt_uid=uid, option=PauseOption.IMMEDIATE
+        )
+    )
+    await gateway.step()
+    await gateway.step()
+    await store.write(
+        lambda tx: tx.request_end(principal="bob", client_id=CLIENT, attempt_uid=uid, action=EndAction.HALT)
+    )
+    await gateway.step()
+    await gateway.step()
+    assert manager_commands(relay) == ["re_pause immediate", "re_halt"]
+    assert (await only_attempt(store)).state is AttemptState.ABORTED
+    assert await execution_state(store, x) is QueueExecutionState.STOPPED
+    assert await operation_state(store, second) is OperationState.QUEUED
 
 
 @pytest.mark.asyncio

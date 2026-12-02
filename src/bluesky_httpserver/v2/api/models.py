@@ -20,12 +20,14 @@ from ..store import (
     AttemptRecord,
     AttemptState,
     ControlRecord,
+    EndAction,
     EventRecord,
     EventType,
     FailurePolicy,
     OperationRecord,
     OperationSpec,
     OperationState,
+    PauseOption,
     ProposalRecord,
     ProposalState,
     QueueExecutionRecord,
@@ -44,6 +46,10 @@ MAX_BATCH_OPERATIONS = 100
 def utc(microseconds: int) -> datetime:
     """Convert a store timestamp, in UTC microseconds since the Unix epoch, to an aware datetime."""
     return _EPOCH + timedelta(microseconds=microseconds)
+
+
+def _optional_utc(microseconds: int | None) -> datetime | None:
+    return None if microseconds is None else utc(microseconds)
 
 
 def _not_blank(value: str) -> str:
@@ -480,10 +486,18 @@ class AttemptView(_Model):
     """Why it ended as it did, if known."""
     traceback: str | None
     """Python traceback of the failure; null unless the worker reported one."""
-    safe_stop_requested_at: datetime | None
-    """When a safe stop was requested; null if none was."""
-    stop_now_requested_at: datetime | None
-    """When a stop now was requested; null if none was."""
+    pause_requested: PauseOption | None
+    """Pause asked for and not yet satisfied by a resume: `deferred` or `immediate`."""
+    pause_requested_at: datetime | None
+    """When that pause was last asked for or escalated."""
+    resume_requested_at: datetime | None
+    """When a resume was asked for; null once RE Manager reports the operation running again."""
+    end_requested: EndAction | None
+    """How a principal asked the paused operation to end: `stop`, `abort` or `halt`; once set, never changes."""
+    end_requested_at: datetime | None
+    """When the end was asked for."""
+    paused_at: datetime | None
+    """When RE Manager was last seen paused on the attempt; null while it runs."""
     current_run_uids: list[str] | None
     """Bluesky runs a running attempt has opened so far, as RE Manager last reported them; null for an attempt
     that is not running, or whose runs RE Manager has not reported yet. A finished attempt's runs are the
@@ -501,14 +515,21 @@ class AttemptView(_Model):
             item_uid=record.item_uid,
             diagnostic=record.diagnostic,
             traceback=record.traceback,
-            safe_stop_requested_at=(
-                None if record.safe_stop_requested_at is None else utc(record.safe_stop_requested_at)
-            ),
-            stop_now_requested_at=(
-                None if record.stop_now_requested_at is None else utc(record.stop_now_requested_at)
-            ),
+            pause_requested=record.pause_requested,
+            pause_requested_at=_optional_utc(record.pause_requested_at),
+            resume_requested_at=_optional_utc(record.resume_requested_at),
+            end_requested=record.end_requested,
+            end_requested_at=_optional_utc(record.end_requested_at),
+            paused_at=_optional_utc(record.paused_at),
             current_run_uids=None if current_run_uids is None else list(current_run_uids),
         )
+
+
+class AttemptPause(_RequestBody):
+    """Pause a running operation."""
+
+    option: PauseOption = PauseOption.DEFERRED
+    """`deferred` pauses at the plan's next checkpoint; `immediate` interrupts a move or wait at once."""
 
 
 class ActiveExecutionView(_Model):
@@ -635,8 +656,8 @@ class ReadinessView(_Model):
     """`incompatible` if a queued or live operation was validated against a descriptor the worker no longer
     offers; `unavailable` before the catalog is first loaded. Ready when `compatible`."""
     dispatch: DispatchState
-    """`blocked` after an attempt's outcome could not be proven, until `POST /api/v2/recovery/acknowledge`.
-    Ready when `open`."""
+    """`blocked` after an attempt's outcome could not be proven, until `POST /api/v2/recovery/acknowledge`;
+    `paused` while the running operation is paused, until it is resumed or ended. Ready when `open`."""
 
     @classmethod
     def from_readiness(cls, readiness: Readiness) -> ReadinessView:

@@ -425,6 +425,32 @@ class QueueServerClient:
         """Blocking `AsyncQueueServerClient.stop_now`."""
         return self._run(self._client.stop_now(attempt_uid, idempotency_key=idempotency_key))
 
+    def pause(
+        self,
+        attempt_uid: str,
+        option: Literal["deferred", "immediate"] = "deferred",
+        *,
+        idempotency_key: str | None = None,
+    ) -> Attempt:
+        """Blocking `AsyncQueueServerClient.pause`."""
+        return self._run(self._client.pause(attempt_uid, option, idempotency_key=idempotency_key))
+
+    def resume(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """Blocking `AsyncQueueServerClient.resume`."""
+        return self._run(self._client.resume(attempt_uid, idempotency_key=idempotency_key))
+
+    def stop(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """Blocking `AsyncQueueServerClient.stop`."""
+        return self._run(self._client.stop(attempt_uid, idempotency_key=idempotency_key))
+
+    def abort(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """Blocking `AsyncQueueServerClient.abort`."""
+        return self._run(self._client.abort(attempt_uid, idempotency_key=idempotency_key))
+
+    def halt(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """Blocking `AsyncQueueServerClient.halt`."""
+        return self._run(self._client.halt(attempt_uid, idempotency_key=idempotency_key))
+
     def acknowledge_recovery(
         self, note: str, *, revision: int | None = None, idempotency_key: str | None = None
     ) -> QueueExecution:

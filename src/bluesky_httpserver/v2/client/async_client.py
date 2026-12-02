@@ -453,9 +453,10 @@ class AsyncQueueServerClient:
     async def claim_control(self, *, idempotency_key: str | None = None) -> Control:
         """Take control when nobody holds it. Needs the Operate role.
 
-        Only the holder may approve or reject proposals, edit the queue, start queue executions or acknowledge
-        recovery; stopping needs only the Operate role. Control does not expire, and every client acting as the
-        caller shares it. If the caller already holds control, it is returned unchanged. See also `hold_control`.
+        Only the holder may approve or reject proposals, edit the queue, start queue executions, resume a paused
+        operation or acknowledge recovery; pausing and stopping need only the Operate role. Control does not
+        expire, and every client acting as the caller shares it. If the caller already holds control, it is
+        returned unchanged. See also `hold_control`.
 
         Parameters
         ----------
@@ -1277,12 +1278,12 @@ class AsyncQueueServerClient:
         return QueueExecution.model_validate_json(response.content)
 
     async def safe_stop(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
-        """Stop a live attempt safely. Needs the Operate role; control is not needed.
+        """Stop a live attempt safely, in one request. Needs the Operate role; control is not needed.
 
-        The controller pauses the plan at its next checkpoint and aborts it; a plan in the middle of a move or a
-        wait continues until then, which `stop_now` does not wait for. If the operation finishes first, its own
-        outcome stands. Either way, the queue execution stops once the attempt ends. Sends no queue revision, so
-        a stop never fails because the queue changed.
+        The controller pauses the plan at its next checkpoint, then aborts it; an end already requested stands. A
+        plan in the middle of a move or a wait continues until then, which `stop_now` does not wait for. If the
+        operation finishes first, its own outcome stands. Either way, the queue execution stops once the attempt
+        ends. Sends no queue revision, so a stop never fails because the queue changed.
 
         Parameters
         ----------
@@ -1294,28 +1295,22 @@ class AsyncQueueServerClient:
         Returns
         -------
         Attempt
-            The attempt, with ``safe_stop_requested_at`` set.
+            The attempt, with ``pause_requested`` and ``end_requested`` set.
 
         Raises
         ------
         ApiError
             Code ``attempt_not_live`` if the attempt has already ended.
         """
-        response = await self._mutate(
-            "POST",
-            f"{_API}/attempts/{quote(attempt_uid, safe='')}/safe-stop",
-            revision=None,
-            idempotency_key=idempotency_key,
-        )
-        return Attempt.model_validate_json(response.content)
+        return await self._attempt_request(attempt_uid, "safe-stop", idempotency_key=idempotency_key)
 
     async def stop_now(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
-        """Stop a live attempt at once. Needs the Operate role; control is not needed.
+        """Stop a live attempt at once, in one request. Needs the Operate role; control is not needed.
 
-        The controller pauses the plan immediately, interrupting a move or a wait in progress, and aborts it; this
-        also escalates a `safe_stop` that has not taken effect yet. If the operation finishes first, or fails
-        while being stopped, its own outcome stands. Either way, the queue execution stops once the attempt ends.
-        Sends no queue revision, so a stop never fails because the queue changed.
+        The controller pauses the plan immediately, interrupting a move or a wait in progress, then aborts it; an
+        end already requested stands. This also escalates a pause that has not landed yet. If the operation
+        finishes first, or fails while being stopped, its own outcome stands. Either way, the queue execution
+        stops once the attempt ends. Sends no queue revision, so a stop never fails because the queue changed.
 
         Parameters
         ----------
@@ -1327,16 +1322,126 @@ class AsyncQueueServerClient:
         Returns
         -------
         Attempt
-            The attempt, with ``stop_now_requested_at`` set.
+            The attempt, with ``pause_requested`` and ``end_requested`` set.
 
         Raises
         ------
         ApiError
             Code ``attempt_not_live`` if the attempt has already ended.
         """
+        return await self._attempt_request(attempt_uid, "stop-now", idempotency_key=idempotency_key)
+
+    async def pause(
+        self,
+        attempt_uid: str,
+        option: Literal["deferred", "immediate"] = "deferred",
+        *,
+        idempotency_key: str | None = None,
+    ) -> Attempt:
+        """Pause a live attempt and keep it paused until it is resumed or ended. Needs the Operate role; control
+        is not needed.
+
+        The ``operation.paused`` event reports that the pause has landed; `readiness` then reports
+        ``dispatch == "paused"``. A pause already asked for is escalated to ``immediate``, never weakened.
+
+        Parameters
+        ----------
+        attempt_uid : str
+            The live attempt.
+        option : {"deferred", "immediate"}, optional
+            ``deferred`` pauses at the plan's next checkpoint; ``immediate`` interrupts a move or a wait at once.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Attempt
+            The attempt, with ``pause_requested`` set.
+
+        Raises
+        ------
+        ApiError
+            Code ``attempt_not_live`` if the attempt has already ended.
+        """
+        return await self._attempt_request(
+            attempt_uid, "pause", json={"option": option}, idempotency_key=idempotency_key
+        )
+
+    async def resume(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """Continue a paused attempt. Needs the Operate role and control.
+
+        The ``operation.resumed`` event reports the plan running again.
+
+        Parameters
+        ----------
+        attempt_uid : str
+            The paused attempt.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Attempt
+            The attempt, with ``resume_requested_at`` set.
+
+        Raises
+        ------
+        ApiError
+            Code ``attempt_not_paused`` if the pause has not landed, ``attempt_ending`` if it is being stopped,
+            aborted or halted, or ``attempt_not_live`` if it has already ended.
+        """
+        return await self._attempt_request(attempt_uid, "resume", idempotency_key=idempotency_key)
+
+    async def stop(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """End a paused attempt as a success, after the plan's cleanup. Needs the Operate role; control is not
+        needed.
+
+        The queue execution stops once the attempt ends.
+
+        Parameters
+        ----------
+        attempt_uid : str
+            The paused attempt.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Attempt
+            The attempt, with ``end_requested`` set.
+
+        Raises
+        ------
+        ApiError
+            Code ``attempt_not_paused`` if the pause has not landed, ``attempt_ending`` if another end was asked
+            for, or ``attempt_not_live`` if it has already ended.
+        """
+        return await self._attempt_request(attempt_uid, "stop", idempotency_key=idempotency_key)
+
+    async def abort(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """End a paused attempt as aborted, after the plan's cleanup. Needs the Operate role; control is not
+        needed.
+
+        As `stop`, otherwise.
+        """
+        return await self._attempt_request(attempt_uid, "abort", idempotency_key=idempotency_key)
+
+    async def halt(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
+        """End a paused attempt at once, without the plan's cleanup; it is recorded as aborted. Needs the Operate
+        role; control is not needed.
+
+        As `stop`, otherwise.
+        """
+        return await self._attempt_request(attempt_uid, "halt", idempotency_key=idempotency_key)
+
+    async def _attempt_request(
+        self, attempt_uid: str, verb: str, *, json: Any = None, idempotency_key: str | None
+    ) -> Attempt:
+        """Send a request on an attempt; it takes no queue revision."""
         response = await self._mutate(
             "POST",
-            f"{_API}/attempts/{quote(attempt_uid, safe='')}/stop-now",
+            f"{_API}/attempts/{quote(attempt_uid, safe='')}/{verb}",
+            json=json,
             revision=None,
             idempotency_key=idempotency_key,
         )

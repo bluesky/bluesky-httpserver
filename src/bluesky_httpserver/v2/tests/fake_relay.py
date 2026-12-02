@@ -125,11 +125,28 @@ class FakeRelay:
 
     async def re_pause(self, option: Literal["deferred", "immediate"]) -> None:
         self._call("re_pause", f"re_pause {option}")
+        if self.state.manager_state != "executing_queue":
+            raise RelayRejected("re_pause", "Run Engine is not running a plan")
         if option == "immediate" or self.deferred_pause_lands:
             self.state = dataclasses.replace(self.state, manager_state="paused")
 
-    async def re_abort(self) -> None:
-        self._call("re_abort")
+    def _require_paused(self, method: str) -> None:
+        self._call(method)
         if self.state.manager_state != "paused":
-            raise RelayRejected("re_abort", "RE Manager is not paused")
+            raise RelayRejected(method, f"RE Manager is not paused: current state is '{self.state.manager_state}'")
+
+    async def re_resume(self) -> None:
+        self._require_paused("re_resume")
+        self.state = dataclasses.replace(self.state, manager_state="executing_queue")
+
+    async def re_stop(self) -> None:
+        self._require_paused("re_stop")
+        self.finish_running("stopped")
+
+    async def re_abort(self) -> None:
+        self._require_paused("re_abort")
         self.finish_running("aborted")
+
+    async def re_halt(self) -> None:
+        self._require_paused("re_halt")
+        self.finish_running("halted")

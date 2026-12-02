@@ -18,7 +18,15 @@ import pytest
 import zmq
 
 from bluesky_httpserver.v2.gateway import WorkerGateway
-from bluesky_httpserver.v2.store import AttemptState, EventRecord, EventType, OperationState, Store
+from bluesky_httpserver.v2.store import (
+    AttemptState,
+    EndAction,
+    EventRecord,
+    EventType,
+    OperationState,
+    PauseOption,
+    Store,
+)
 from bluesky_httpserver.v2.zmq_relay import ZmqManagerRelay
 
 from .conftest import CLIENT, claim_control, start
@@ -155,15 +163,16 @@ def re_manager(tmp_path: Path) -> Iterator[Manager]:
                 process.wait()
 
 
-async def events_until(store: Store, event_type: EventType) -> list[EventRecord]:
-    """Return the events up to and including the first of ``event_type``."""
+async def events_until(store: Store, event_type: EventType, after: int = 0) -> list[EventRecord]:
+    """Return the events after ``after`` up to and including the first of ``event_type``."""
     events: list[EventRecord] = []
     while True:
-        for event in await store.events_after(events[-1].event_id if events else 0):
+        cursor = events[-1].event_id if events else after
+        for event in await store.events_after(cursor):
             events.append(event)
             if event.event_type is event_type:
                 return events
-        await store.wait_for_event(events[-1].event_id if events else 0)
+        await store.wait_for_event(events[-1].event_id if events else after)
 
 
 @pytest.mark.asyncio
@@ -351,7 +360,9 @@ async def test_stop_now_interrupts_a_wait(re_manager, db_path):
 
             # Bob does not hold control, which alice does.
             await store.write(
-                lambda tx: tx.request_stop_now(principal="bob", client_id=CLIENT, attempt_uid=attempt_uid)
+                lambda tx: tx.request_stop(
+                    principal="bob", client_id=CLIENT, attempt_uid=attempt_uid, option=PauseOption.IMMEDIATE
+                )
             )
             requested = time.monotonic()
             async with asyncio.timeout(15):
@@ -366,12 +377,79 @@ async def test_stop_now_interrupts_a_wait(re_manager, db_path):
         assert aborted.attempt_uid == attempt_uid
         attempt = await store.read(lambda tx: tx.attempt(attempt_uid))
         assert attempt.state is AttemptState.ABORTED
-        assert attempt.stop_now_requested_at is not None
+        assert attempt.end_requested is EndAction.ABORT
         queued = await store.read(lambda tx: tx.operation(operation_uids[1]))
         assert queued.state is OperationState.QUEUED
 
         (item,) = request(re_manager.control, "history_get")["items"]
         assert (item["item_uid"], item["result"]["exit_status"]) == (attempt.item_uid, "aborted")
+    finally:
+        relay.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_then_stop(re_manager, db_path):
+    """A count that waits 30 s between its readings is paused at once, resumed, paused again and stopped: it
+    ends as a success, and the execution stops."""
+    store = await Store.open(db_path)
+    relay = ZmqManagerRelay(re_manager.control, re_manager.info, timeout_seconds=5.0)
+    try:
+        gateway = WorkerGateway(store=store, relay=relay, user_group="primary", poll_seconds=60)
+        task = asyncio.create_task(gateway.run())
+        try:
+            await wait_until(lambda: gateway.readiness().ready, "the controller to be ready")
+            descriptor = gateway.catalog().descriptor("demo.count", "1")
+            await claim_control(store)
+            _, revision = await store.write(
+                lambda tx: tx.submit(
+                    principal="alice",
+                    client_id=CLIENT,
+                    expected_revision=0,
+                    operation_id="demo.count",
+                    operation_version="1",
+                    parameters={"detectors": ["primary"], "num": 2, "delay": 30},
+                    descriptor_sha256=descriptor.sha256,
+                )
+            )
+            await start(store, revision)
+            async with asyncio.timeout(60):
+                (*_, running) = await events_until(store, EventType.OPERATION_RUNNING)
+            attempt_uid = running.attempt_uid
+            assert attempt_uid is not None
+
+            async def pause_and_wait(after: int) -> int:
+                await store.write(
+                    lambda tx: tx.request_pause(
+                        principal="bob", client_id=CLIENT, attempt_uid=attempt_uid, option=PauseOption.IMMEDIATE
+                    )
+                )
+                async with asyncio.timeout(15):
+                    return (await events_until(store, EventType.OPERATION_PAUSED, after))[-1].event_id
+
+            paused = await pause_and_wait(running.event_id)
+            assert gateway.readiness().dispatch == "paused"
+            await store.write(
+                lambda tx: tx.request_resume(principal="alice", client_id=CLIENT, attempt_uid=attempt_uid)
+            )
+            async with asyncio.timeout(15):
+                resumed = (await events_until(store, EventType.OPERATION_RESUMED, paused))[-1].event_id
+            paused = await pause_and_wait(resumed)
+            await store.write(
+                lambda tx: tx.request_end(
+                    principal="bob", client_id=CLIENT, attempt_uid=attempt_uid, action=EndAction.STOP
+                )
+            )
+            async with asyncio.timeout(30):
+                await events_until(store, EventType.QUEUE_EXECUTION_STOPPED, paused)
+        finally:
+            task.cancel()
+            await asyncio.wait([task])
+
+        attempt = await store.read(lambda tx: tx.attempt(attempt_uid))
+        assert attempt.state is AttemptState.SUCCEEDED
+        (item,) = request(re_manager.control, "history_get")["items"]
+        assert (item["item_uid"], item["result"]["exit_status"]) == (attempt.item_uid, "stopped")
     finally:
         relay.close()
         await store.close()

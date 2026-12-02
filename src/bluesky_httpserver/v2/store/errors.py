@@ -2,7 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .records import AttemptState, OperationState, ProposalState, QueueExecutionState, SuspensionKind
+from .records import (
+    AttemptState,
+    EndAction,
+    OperationState,
+    ProposalState,
+    QueueExecutionState,
+    SuspensionKind,
+)
 
 
 class StoreError(Exception):
@@ -146,6 +153,19 @@ class AttemptNotLive(StoreError):
         self.attempt_uid = attempt_uid
         self.state = state
         super().__init__(f"attempt {attempt_uid} is {state.value}, not claimed or running")
+
+
+class AttemptNotPaused(StoreError):
+    def __init__(self, attempt_uid: str):
+        self.attempt_uid = attempt_uid
+        super().__init__(f"attempt {attempt_uid} is not paused")
+
+
+class AttemptEnding(StoreError):
+    def __init__(self, attempt_uid: str, action: EndAction):
+        self.attempt_uid = attempt_uid
+        self.action = action
+        super().__init__(f"attempt {attempt_uid} is already being ended by {action.value}")
 
 
 class DispatchBlocked(StoreError):

@@ -17,14 +17,16 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, TypeVar
 
 import aiosqlite
 
 from .errors import (
     AlreadySuspended,
+    AttemptEnding,
     AttemptNotFound,
     AttemptNotLive,
+    AttemptNotPaused,
     ControlHeld,
     ControlRequired,
     DispatchBlocked,
@@ -57,6 +59,7 @@ from .records import (
     AttemptRecord,
     AttemptState,
     ControlRecord,
+    EndAction,
     EventRecord,
     EventType,
     FailurePolicy,
@@ -65,6 +68,7 @@ from .records import (
     OperationRecord,
     OperationSpec,
     OperationState,
+    PauseOption,
     ProposalRecord,
     ProposalState,
     QueueExecutionRecord,
@@ -87,9 +91,6 @@ _TERMINAL_ATTEMPT_EVENTS: Mapping[AttemptState, EventType] = {
 
 # Outcomes later evidence may record for an unknown attempt.
 _PROVEN_OUTCOMES = frozenset({AttemptState.SUCCEEDED, AttemptState.FAILED, AttemptState.ABORTED})
-
-# Attempt columns recording a stop request.
-_StopColumn = Literal["safe_stop_requested_at", "stop_now_requested_at"]
 
 # Operations with the attempt that executes each, if claimed; there is at most one per operation.
 _OPERATIONS = (
@@ -226,8 +227,12 @@ def _row_to_attempt(row: sqlite3.Row) -> AttemptRecord:
         item_uid=row["item_uid"],
         diagnostic=row["diagnostic"],
         traceback=row["traceback"],
-        safe_stop_requested_at=row["safe_stop_requested_at"],
-        stop_now_requested_at=row["stop_now_requested_at"],
+        pause_requested=None if row["pause_requested"] is None else PauseOption(row["pause_requested"]),
+        pause_requested_at=row["pause_requested_at"],
+        resume_requested_at=row["resume_requested_at"],
+        end_requested=None if row["end_requested"] is None else EndAction(row["end_requested"]),
+        end_requested_at=row["end_requested_at"],
+        paused_at=row["paused_at"],
     )
 
 
@@ -2097,10 +2102,10 @@ class Transaction(ReadTransaction):
     ) -> tuple[AttemptRecord, int]:
         """Record how a claimed or running attempt ended, and end or block its execution accordingly.
 
-        The execution stops after an aborted attempt, after an attempt a principal asked to stop (safe stop or
-        stop now) whatever its outcome, and after a failed one under `FailurePolicy.STOP_ON_FAILURE`; unless kept
-        open, it completes when nothing is left to claim. An ``unknown`` outcome blocks the execution under either
-        policy, until `acknowledge_recovery`.
+        The execution stops after an aborted attempt, after an attempt a principal asked to stop, abort or halt
+        whatever its outcome, and after a failed one under `FailurePolicy.STOP_ON_FAILURE`; unless kept open, it
+        completes when nothing is left to claim. An ``unknown`` outcome blocks the execution under either policy,
+        until `acknowledge_recovery`.
 
         Parameters
         ----------
@@ -2158,12 +2163,12 @@ class Transaction(ReadTransaction):
             await self._block_execution(attempt, revision)
         else:
             execution = await self.queue_execution(attempt.queue_execution_uid)
-            # A stop request ends the execution even if the attempt finished first, or failed because it could
-            # not pause, so that nothing else starts once someone has asked to stop.
+            # A stop, abort or halt asked for ends the execution even if the attempt finished first, or failed
+            # because it could not pause, so that nothing else starts once someone has asked to end it. A pause
+            # alone does not.
             stop = (
                 state is AttemptState.ABORTED
-                or attempt.safe_stop_requested_at is not None
-                or attempt.stop_now_requested_at is not None
+                or attempt.end_requested is not None
                 or (state is AttemptState.FAILED and execution.policy is FailurePolicy.STOP_ON_FAILURE)
             )
             await self._end_execution_if_done(
@@ -2241,14 +2246,14 @@ class Transaction(ReadTransaction):
         )
         return await self.attempt(attempt_uid), revision
 
-    async def request_safe_stop(
-        self, *, principal: str, client_id: str, attempt_uid: str
+    async def request_pause(
+        self, *, principal: str, client_id: str, attempt_uid: str, option: PauseOption
     ) -> tuple[AttemptRecord, int]:
-        """Ask for a live attempt to be paused at its next checkpoint and aborted.
+        """Ask for a live attempt's plan to pause and stay paused until it is resumed or ended.
 
-        Takes no revision and needs no control, so a stop never fails because the queue changed or because
-        another principal holds control. Asking again changes nothing. The attempt's queue execution stops
-        once the attempt ends, whatever its outcome.
+        Takes no revision and needs no control. A pause already asked for is escalated to ``immediate``, never
+        weakened, and a resume not yet observed is cancelled; otherwise asking again changes nothing. A pause alone
+        does not stop the queue execution.
 
         Parameters
         ----------
@@ -2258,13 +2263,15 @@ class Transaction(ReadTransaction):
             Client application the principal acts through.
         attempt_uid : str
             Claimed or running attempt.
+        option : PauseOption
+            How soon the plan pauses.
 
         Returns
         -------
         attempt : AttemptRecord
-            The attempt, with ``safe_stop_requested_at`` set.
+            The attempt, with ``pause_requested`` set.
         revision : int
-            The queue revision after the request; unchanged if a safe stop was already requested.
+            The queue revision after the request; unchanged if nothing changed.
 
         Raises
         ------
@@ -2273,71 +2280,275 @@ class Transaction(ReadTransaction):
         AttemptNotLive
             ``attempt_uid`` has already ended.
         """
-        return await self._request_stop(
-            principal, client_id, attempt_uid, "safe_stop_requested_at", EventType.OPERATION_SAFE_STOP_REQUESTED
-        )
-
-    async def request_stop_now(
-        self, *, principal: str, client_id: str, attempt_uid: str
-    ) -> tuple[AttemptRecord, int]:
-        """Ask for a live attempt to be paused at once and aborted.
-
-        Unlike `request_safe_stop`, the pause interrupts whatever the plan is doing, such as a move or a wait,
-        instead of waiting for its next checkpoint; it also escalates a safe stop already requested. Takes no
-        revision and needs no control, so a stop never fails because the queue changed or because another
-        principal holds control. Asking again changes nothing. The attempt's queue execution stops once the
-        attempt ends, whatever its outcome.
-
-        Parameters
-        ----------
-        principal : str
-            Principal asking.
-        client_id : str
-            Client application the principal acts through.
-        attempt_uid : str
-            Claimed or running attempt.
-
-        Returns
-        -------
-        attempt : AttemptRecord
-            The attempt, with ``stop_now_requested_at`` set.
-        revision : int
-            The queue revision after the request; unchanged if a stop now was already requested.
-
-        Raises
-        ------
-        AttemptNotFound
-            ``attempt_uid`` does not exist.
-        AttemptNotLive
-            ``attempt_uid`` has already ended.
-        """
-        return await self._request_stop(
-            principal, client_id, attempt_uid, "stop_now_requested_at", EventType.OPERATION_STOP_NOW_REQUESTED
-        )
-
-    async def _request_stop(
-        self, principal: str, client_id: str, attempt_uid: str, column: _StopColumn, event_type: EventType
-    ) -> tuple[AttemptRecord, int]:
         self._require_active()
-        attempt = await self.attempt(attempt_uid)
-        if attempt.state not in (AttemptState.CLAIMED, AttemptState.RUNNING):
-            raise AttemptNotLive(attempt_uid, attempt.state)
-        if getattr(attempt, column) is not None:
+        attempt = await self._live_attempt(attempt_uid)
+        pause = await self._ask_pause(attempt, option)
+        if pause is None:
             return attempt, await self._revision()
-        # ``column`` is one of two literal column names, never caller input.
-        await self._conn.execute(f"UPDATE attempts SET {column}=? WHERE attempt_uid=?", (self._now, attempt_uid))
         revision = await self._bump_revision()
-        await self._append_event(
-            ActorKind.PRINCIPAL,
-            principal,
-            event_type,
+        await self._attempt_event(
+            attempt,
+            EventType.OPERATION_PAUSE_REQUESTED,
             revision,
-            {},
+            {"option": pause.value},
+            principal=principal,
             client_id=client_id,
-            operation_uid=attempt.operation_uid,
-            queue_execution_uid=attempt.queue_execution_uid,
-            attempt_uid=attempt_uid,
         )
+        return await self.attempt(attempt_uid), revision
+
+    async def request_resume(
+        self, *, principal: str, client_id: str, attempt_uid: str
+    ) -> tuple[AttemptRecord, int]:
+        """Ask for a paused attempt's plan to continue.
+
+        Needs control, as starting does: it lets work run again. Satisfies the pause asked for; asking again
+        before the resume is observed changes nothing.
+
+        Parameters
+        ----------
+        principal : str
+            Principal asking.
+        client_id : str
+            Client application the principal acts through.
+        attempt_uid : str
+            Attempt RE Manager was seen paused on.
+
+        Returns
+        -------
+        attempt : AttemptRecord
+            The attempt, with ``resume_requested_at`` set.
+        revision : int
+            The queue revision after the request; unchanged if nothing changed.
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        AttemptNotFound
+            ``attempt_uid`` does not exist.
+        AttemptNotLive
+            ``attempt_uid`` has already ended.
+        AttemptEnding
+            A stop, abort or halt of the attempt was asked for.
+        AttemptNotPaused
+            RE Manager has not been seen paused on the attempt.
+        """
+        self._require_active()
+        await self._require_control(principal)
+        attempt = await self._live_attempt(attempt_uid)
+        if attempt.end_requested is not None:
+            raise AttemptEnding(attempt_uid, attempt.end_requested)
+        if attempt.paused_at is None:
+            raise AttemptNotPaused(attempt_uid)
+        if attempt.resume_requested_at is not None and attempt.pause_requested is None:
+            return attempt, await self._revision()
+        await self._conn.execute(
+            "UPDATE attempts SET resume_requested_at=?, pause_requested=NULL, pause_requested_at=NULL"
+            " WHERE attempt_uid=?",
+            (self._now, attempt_uid),
+        )
+        revision = await self._bump_revision()
+        await self._attempt_event(
+            attempt, EventType.OPERATION_RESUME_REQUESTED, revision, {}, principal=principal, client_id=client_id
+        )
+        return await self.attempt(attempt_uid), revision
+
+    async def request_end(
+        self, *, principal: str, client_id: str, attempt_uid: str, action: EndAction
+    ) -> tuple[AttemptRecord, int]:
+        """Ask for a paused attempt's plan to end: stop, abort or halt it.
+
+        Takes no revision and needs no control: it only reduces what runs. The queue execution stops once the
+        attempt ends, whatever its outcome. The end cannot be changed or undone; asking again for the same one
+        changes nothing.
+
+        Parameters
+        ----------
+        principal : str
+            Principal asking.
+        client_id : str
+            Client application the principal acts through.
+        attempt_uid : str
+            Attempt RE Manager was seen paused on.
+        action : EndAction
+            How the plan ends.
+
+        Returns
+        -------
+        attempt : AttemptRecord
+            The attempt, with ``end_requested`` set.
+        revision : int
+            The queue revision after the request; unchanged if nothing changed.
+
+        Raises
+        ------
+        AttemptNotFound
+            ``attempt_uid`` does not exist.
+        AttemptNotLive
+            ``attempt_uid`` has already ended.
+        AttemptEnding
+            Another end of the attempt was asked for.
+        AttemptNotPaused
+            RE Manager has not been seen paused on the attempt.
+        """
+        self._require_active()
+        attempt = await self._live_attempt(attempt_uid)
+        if attempt.end_requested is not None:
+            if attempt.end_requested is action:
+                return attempt, await self._revision()
+            raise AttemptEnding(attempt_uid, attempt.end_requested)
+        if attempt.paused_at is None:
+            raise AttemptNotPaused(attempt_uid)
+        await self._ask_end(attempt, action)
+        revision = await self._bump_revision()
+        await self._attempt_event(
+            attempt,
+            EventType.OPERATION_END_REQUESTED,
+            revision,
+            {"action": action.value},
+            principal=principal,
+            client_id=client_id,
+        )
+        return await self.attempt(attempt_uid), revision
+
+    async def request_stop(
+        self, *, principal: str, client_id: str, attempt_uid: str, option: PauseOption
+    ) -> tuple[AttemptRecord, int]:
+        """Ask for a live attempt's plan to pause and then abort, in one request.
+
+        Asks for the pause as `request_pause` does, and for an abort unless an end was already asked for, which
+        stands. Takes no revision and needs no control, so a stop never fails because the queue changed or because
+        another principal holds control. The queue execution stops once the attempt ends, whatever its outcome.
+
+        Parameters
+        ----------
+        principal : str
+            Principal asking.
+        client_id : str
+            Client application the principal acts through.
+        attempt_uid : str
+            Claimed or running attempt.
+        option : PauseOption
+            How soon the plan pauses before it is aborted.
+
+        Returns
+        -------
+        attempt : AttemptRecord
+            The attempt, with ``pause_requested`` and ``end_requested`` set.
+        revision : int
+            The queue revision after the request; unchanged if nothing changed.
+
+        Raises
+        ------
+        AttemptNotFound
+            ``attempt_uid`` does not exist.
+        AttemptNotLive
+            ``attempt_uid`` has already ended.
+        """
+        self._require_active()
+        attempt = await self._live_attempt(attempt_uid)
+        pause = await self._ask_pause(attempt, option)
+        end = attempt.end_requested is None
+        if end:
+            await self._ask_end(attempt, EndAction.ABORT)
+        if pause is None and not end:
+            return attempt, await self._revision()
+        revision = await self._bump_revision()
+        if pause is not None:
+            await self._attempt_event(
+                attempt,
+                EventType.OPERATION_PAUSE_REQUESTED,
+                revision,
+                {"option": pause.value},
+                principal=principal,
+                client_id=client_id,
+            )
+        if end:
+            await self._attempt_event(
+                attempt,
+                EventType.OPERATION_END_REQUESTED,
+                revision,
+                {"action": EndAction.ABORT.value},
+                principal=principal,
+                client_id=client_id,
+            )
+        return await self.attempt(attempt_uid), revision
+
+    async def mark_attempt_paused(self, *, attempt_uid: str) -> tuple[AttemptRecord, int]:
+        """Record that RE Manager reported a running attempt's plan paused.
+
+        Recording it again changes nothing.
+
+        Parameters
+        ----------
+        attempt_uid : str
+            Running attempt.
+
+        Returns
+        -------
+        attempt : AttemptRecord
+            The attempt, with ``paused_at`` set.
+        revision : int
+            The queue revision after the change; unchanged if nothing changed.
+
+        Raises
+        ------
+        AttemptNotFound
+            ``attempt_uid`` does not exist.
+        AttemptNotLive
+            ``attempt_uid`` has already ended.
+        InvalidAttemptTransition
+            ``attempt_uid`` is not running.
+        """
+        self._require_active()
+        attempt = await self._live_attempt(attempt_uid)
+        if attempt.state is not AttemptState.RUNNING:
+            raise InvalidAttemptTransition(attempt_uid, attempt.state, AttemptState.RUNNING)
+        if attempt.paused_at is not None:
+            return attempt, await self._revision()
+        await self._conn.execute("UPDATE attempts SET paused_at=? WHERE attempt_uid=?", (self._now, attempt_uid))
+        revision = await self._bump_revision()
+        await self._attempt_event(attempt, EventType.OPERATION_PAUSED, revision, {})
+        return await self.attempt(attempt_uid), revision
+
+    async def mark_attempt_resumed(self, *, attempt_uid: str) -> tuple[AttemptRecord, int]:
+        """Record that RE Manager reported a paused attempt's plan running again.
+
+        Clears the resume asked for, and the pause asked for if the plan has paused since; a pause asked for
+        after the plan paused stays asked for. Recording it again changes nothing.
+
+        Parameters
+        ----------
+        attempt_uid : str
+            Running attempt.
+
+        Returns
+        -------
+        attempt : AttemptRecord
+            The attempt, with ``paused_at`` cleared.
+        revision : int
+            The queue revision after the change; unchanged if nothing changed.
+
+        Raises
+        ------
+        AttemptNotFound
+            ``attempt_uid`` does not exist.
+        AttemptNotLive
+            ``attempt_uid`` has already ended.
+        """
+        self._require_active()
+        attempt = await self._live_attempt(attempt_uid)
+        if attempt.paused_at is None:
+            return attempt, await self._revision()
+        pending = attempt.pause_requested_at is not None and attempt.pause_requested_at > attempt.paused_at
+        pause = attempt.pause_requested if pending else None
+        await self._conn.execute(
+            "UPDATE attempts SET paused_at=NULL, resume_requested_at=NULL, pause_requested=?, pause_requested_at=?"
+            " WHERE attempt_uid=?",
+            (None if pause is None else pause.value, attempt.pause_requested_at if pending else None, attempt_uid),
+        )
+        revision = await self._bump_revision()
+        await self._attempt_event(attempt, EventType.OPERATION_RESUMED, revision, {})
         return await self.attempt(attempt_uid), revision
 
     async def acknowledge_recovery(
@@ -2578,6 +2789,61 @@ class Transaction(ReadTransaction):
         if record.state is not OperationState.QUEUED:
             raise OperationNotPending(operation_uid, record.state)
         return record
+
+    async def _live_attempt(self, attempt_uid: str) -> AttemptRecord:
+        attempt = await self.attempt(attempt_uid)
+        if attempt.state not in (AttemptState.CLAIMED, AttemptState.RUNNING):
+            raise AttemptNotLive(attempt_uid, attempt.state)
+        return attempt
+
+    async def _ask_pause(self, attempt: AttemptRecord, option: PauseOption) -> PauseOption | None:
+        # Asks for the stronger of ``option`` and the pause already asked for, cancelling a resume not yet
+        # observed; returns the pause now asked for, or None if nothing changed.
+        current = attempt.pause_requested
+        pause = PauseOption.IMMEDIATE if PauseOption.IMMEDIATE in (current, option) else option
+        if pause is current and attempt.resume_requested_at is None:
+            return None
+        await self._conn.execute(
+            "UPDATE attempts SET pause_requested=?, pause_requested_at=?, resume_requested_at=NULL"
+            " WHERE attempt_uid=?",
+            (pause.value, self._now, attempt.attempt_uid),
+        )
+        return pause
+
+    async def _ask_end(self, attempt: AttemptRecord, action: EndAction) -> None:
+        # An end supersedes a resume not yet observed: the plan is to end from its pause.
+        await self._conn.execute(
+            "UPDATE attempts SET end_requested=?, end_requested_at=?, resume_requested_at=NULL"
+            " WHERE attempt_uid=?",
+            (action.value, self._now, attempt.attempt_uid),
+        )
+
+    async def _attempt_event(
+        self,
+        attempt: AttemptRecord,
+        event_type: EventType,
+        revision: int,
+        payload: Mapping[str, Any],
+        *,
+        principal: str | None = None,
+        client_id: str | None = None,
+    ) -> None:
+        # An event about ``attempt``, caused by ``principal``, or else by the scheduler for its queue execution.
+        if principal is None:
+            actor_kind, actor_id = ActorKind.SCHEDULER, attempt.queue_execution_uid
+        else:
+            actor_kind, actor_id = ActorKind.PRINCIPAL, principal
+        await self._append_event(
+            actor_kind,
+            actor_id,
+            event_type,
+            revision,
+            payload,
+            client_id=client_id,
+            operation_uid=attempt.operation_uid,
+            queue_execution_uid=attempt.queue_execution_uid,
+            attempt_uid=attempt.attempt_uid,
+        )
 
     async def _set_operation_state(self, operation_uid: str, state: OperationState) -> None:
         # MAX keeps updated_at >= submitted_at (a CHECK) if the clock stepped backwards.

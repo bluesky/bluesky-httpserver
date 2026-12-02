@@ -25,8 +25,10 @@ from ..identity import (
 )
 from ..store import (
     AlreadySuspended,
+    AttemptEnding,
     AttemptNotFound,
     AttemptNotLive,
+    AttemptNotPaused,
     ControlHeld,
     ControlRequired,
     DispatchBlocked,
@@ -147,6 +149,16 @@ ERRORS: dict[str, ErrorCode] = {
         " `POST /api/v2/recovery/acknowledge`.",
     ),
     "attempt_not_live": ErrorCode(409, "The attempt has already ended."),
+    "attempt_not_paused": ErrorCode(
+        409,
+        "The attempt is not paused; pause it with `POST /api/v2/attempts/{attempt_uid}/pause` and wait for"
+        " `operation.paused`.",
+    ),
+    "attempt_ending": ErrorCode(
+        409,
+        "A stop, abort or halt of the attempt was already requested; it can no longer be resumed or ended another"
+        " way. Destroy the worker environment if it does not end.",
+    ),
     "not_blocked": ErrorCode(409, "No queue execution is blocked; there is nothing to acknowledge."),
     "no_fence_evidence": ErrorCode(
         409,
@@ -243,6 +255,8 @@ _CODES: dict[type[Exception], str] = {
     UnknownOperation: "unknown_operation",
     CatalogUnavailable: "catalog_unavailable",
     AttemptNotLive: "attempt_not_live",
+    AttemptNotPaused: "attempt_not_paused",
+    AttemptEnding: "attempt_ending",
     NotBlocked: "not_blocked",
     NoFenceEvidence: "no_fence_evidence",
 }

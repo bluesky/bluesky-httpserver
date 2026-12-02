@@ -1,10 +1,11 @@
 """Routes of the catalog, the queue, its operations, queue executions, attempts and recovery.
 
-Every queue mutation takes ``Idempotency-Key`` and ``If-Match``, except the stops of an attempt (safe stop and
-stop now), which take only ``Idempotency-Key``; its response carries the new revision as ``ETag``. Stops need the
-Operate role but not control. Parameters are validated against the catalog inside the mutation's transaction,
-after any replay, so a retried request gets its original response even if the catalog has changed since.
-Likewise, recovery's fence check runs after any replay.
+Every queue mutation takes ``Idempotency-Key`` and ``If-Match``, except the requests on an attempt (pause, resume,
+stop, abort, halt, safe stop and stop now), which take only ``Idempotency-Key``; its response carries the new
+revision as ``ETag``. Requests on an attempt need the Operate role, and only a resume needs control. Parameters
+are validated against the catalog inside the mutation's transaction, after any replay, so a retried request gets
+its original response even if the catalog has changed since. Likewise, recovery's fence check runs after any
+replay.
 """
 
 from __future__ import annotations
@@ -16,19 +17,23 @@ from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
+from ..identity import Principal
 from ..store import (
     AttemptRecord,
+    EndAction,
     OperationState,
+    PauseOption,
     QueueExecutionRecord,
     ReadTransaction,
     Store,
     StoredResponse,
     Transaction,
 )
-from .dependencies import OperatePrincipal, ReadPrincipal, ServicesDep
+from .dependencies import OperatePrincipal, ReadPrincipal, Services, ServicesDep
 from .errors import error_responses, queue_etag
 from .models import (
     ActiveExecutionView,
+    AttemptPause,
     AttemptView,
     CatalogView,
     OperationBatch,
@@ -414,33 +419,162 @@ async def get_attempt(attempt_uid: str, services: ServicesDep, principal: ReadPr
     return _tagged(AttemptView.from_record(record, services.worker.runs(attempt_uid)), revision)
 
 
+_ATTEMPT_REQUEST_ERRORS = (*IDEMPOTENCY_ERRORS, "invalid_request", "not_found", "attempt_not_live")
+"""Errors of every request on an attempt."""
+
+
 @router.post(
-    "/attempts/{attempt_uid}/safe-stop",
+    "/attempts/{attempt_uid}/pause",
     tags=["executions"],
     response_model=AttemptView,
     status_code=202,
-    responses=tagged_responses(202, *IDEMPOTENCY_ERRORS, "invalid_request", "not_found", "attempt_not_live"),
+    responses=tagged_responses(202, *_ATTEMPT_REQUEST_ERRORS),
     openapi_extra=mutation_headers(if_match=False),
 )
-async def safe_stop_attempt(
-    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
+async def pause_attempt(
+    attempt_uid: str, request: Request, body: AttemptPause, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Stop a live attempt safely. Needs the Operate role; control is not needed.
+    """Pause a live attempt and keep it paused until it is resumed or ended. Needs the Operate role; control is
+    not needed.
 
-    The request is recorded at once; the controller then pauses the plan at its next checkpoint and aborts it.
-    A plan in the middle of a move or a wait continues until its next checkpoint; `stop-now` interrupts it. If
-    the operation finishes first, its own outcome stands. Either way, the queue execution stops once the attempt
-    ends. Takes no `If-Match`, so a stop never fails because the queue changed.
+    The request is recorded at once; the controller then pauses the plan, and `operation.paused` reports that the
+    pause has landed. A pause already asked for is escalated to `immediate`, never weakened. While paused,
+    `GET /ready` reports `dispatch: paused`. Takes no `If-Match`.
     """
     key = require_idempotency_key(request)
 
     async def action(tx: Transaction) -> StoredResponse:
-        record, revision = await tx.request_safe_stop(
+        record, revision = await tx.request_pause(
+            principal=principal.id, client_id=principal.client_id, attempt_uid=attempt_uid, option=body.option
+        )
+        return _stored(202, AttemptView.from_record(record), revision)
+
+    return await run_idempotent(request, services, principal, key=key, body=body, revision=None, action=action)
+
+
+@router.post(
+    "/attempts/{attempt_uid}/resume",
+    tags=["executions"],
+    response_model=AttemptView,
+    status_code=202,
+    responses=tagged_responses(
+        202, *_ATTEMPT_REQUEST_ERRORS, "control_required", "attempt_not_paused", "attempt_ending"
+    ),
+    openapi_extra=mutation_headers(if_match=False),
+)
+async def resume_attempt(
+    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Continue a paused attempt. Needs the Operate role and control.
+
+    Needs the pause to have landed (`operation.paused`); `operation.resumed` reports the plan running again.
+    Takes no `If-Match`.
+    """
+    key = require_idempotency_key(request)
+
+    async def action(tx: Transaction) -> StoredResponse:
+        record, revision = await tx.request_resume(
             principal=principal.id, client_id=principal.client_id, attempt_uid=attempt_uid
         )
         return _stored(202, AttemptView.from_record(record), revision)
 
     return await run_idempotent(request, services, principal, key=key, body=None, revision=None, action=action)
+
+
+_END_RESPONSES = tagged_responses(202, *_ATTEMPT_REQUEST_ERRORS, "attempt_not_paused", "attempt_ending")
+
+
+async def _end_attempt(
+    action: EndAction, attempt_uid: str, request: Request, services: Services, principal: Principal
+) -> JSONResponse:
+    key = require_idempotency_key(request)
+
+    async def end(tx: Transaction) -> StoredResponse:
+        record, revision = await tx.request_end(
+            principal=principal.id, client_id=principal.client_id, attempt_uid=attempt_uid, action=action
+        )
+        return _stored(202, AttemptView.from_record(record), revision)
+
+    return await run_idempotent(request, services, principal, key=key, body=None, revision=None, action=end)
+
+
+@router.post(
+    "/attempts/{attempt_uid}/stop",
+    tags=["executions"],
+    response_model=AttemptView,
+    status_code=202,
+    responses=_END_RESPONSES,
+    openapi_extra=mutation_headers(if_match=False),
+)
+async def stop_attempt(
+    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Stop a paused attempt: the controller ends the paused plan as a success after its cleanup. Needs the
+    Operate role; control is not needed.
+
+    Needs a paused attempt. The queue execution stops once the attempt ends. Takes no `If-Match`.
+    """
+    return await _end_attempt(EndAction.STOP, attempt_uid, request, services, principal)
+
+
+@router.post(
+    "/attempts/{attempt_uid}/abort",
+    tags=["executions"],
+    response_model=AttemptView,
+    status_code=202,
+    responses=_END_RESPONSES,
+    openapi_extra=mutation_headers(if_match=False),
+)
+async def abort_attempt(
+    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Abort a paused attempt: the controller ends it as aborted after its cleanup. Needs the Operate role;
+    control is not needed.
+
+    Needs a paused attempt. The queue execution stops once the attempt ends. Takes no `If-Match`.
+    """
+    return await _end_attempt(EndAction.ABORT, attempt_uid, request, services, principal)
+
+
+@router.post(
+    "/attempts/{attempt_uid}/halt",
+    tags=["executions"],
+    response_model=AttemptView,
+    status_code=202,
+    responses=_END_RESPONSES,
+    openapi_extra=mutation_headers(if_match=False),
+)
+async def halt_attempt(
+    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Halt a paused attempt: the controller ends it at once without cleanup. Needs the Operate role; control
+    is not needed.
+
+    Needs a paused attempt. The queue execution stops once the attempt ends. Takes no `If-Match`.
+    """
+    return await _end_attempt(EndAction.HALT, attempt_uid, request, services, principal)
+
+
+@router.post(
+    "/attempts/{attempt_uid}/safe-stop",
+    tags=["executions"],
+    response_model=AttemptView,
+    status_code=202,
+    responses=tagged_responses(202, *_ATTEMPT_REQUEST_ERRORS),
+    openapi_extra=mutation_headers(if_match=False),
+)
+async def safe_stop_attempt(
+    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Stop a live attempt safely, in one request. Needs the Operate role; control is not needed.
+
+    The request is recorded at once; the controller then pauses the plan at its next checkpoint, then aborts it;
+    an end already requested stands. A plan in the middle of a move or a wait continues until its next
+    checkpoint; `stop-now` interrupts it. If the operation finishes first, its own outcome stands. Either way, the
+    queue execution stops once the attempt ends. Takes no `If-Match`, so a stop never fails because the queue
+    changed.
+    """
+    return await _stop_attempt(PauseOption.DEFERRED, attempt_uid, request, services, principal)
 
 
 @router.post(
@@ -448,28 +582,35 @@ async def safe_stop_attempt(
     tags=["executions"],
     response_model=AttemptView,
     status_code=202,
-    responses=tagged_responses(202, *IDEMPOTENCY_ERRORS, "invalid_request", "not_found", "attempt_not_live"),
+    responses=tagged_responses(202, *_ATTEMPT_REQUEST_ERRORS),
     openapi_extra=mutation_headers(if_match=False),
 )
 async def stop_attempt_now(
     attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Stop a live attempt at once. Needs the Operate role; control is not needed.
+    """Stop a live attempt at once, in one request. Needs the Operate role; control is not needed.
 
     The request is recorded at once; the controller then pauses the plan immediately, interrupting a move or a
-    wait in progress, and aborts it. It also escalates a safe stop that has not taken effect yet. If the
-    operation finishes first, or fails while being stopped, its own outcome stands. Either way, the queue
-    execution stops once the attempt ends. Takes no `If-Match`, so a stop never fails because the queue changed.
+    wait in progress, then aborts it; an end already requested stands. It also escalates a pause that has not
+    landed yet. If the operation finishes first, or fails while being stopped, its own outcome stands. Either way,
+    the queue execution stops once the attempt ends. Takes no `If-Match`, so a stop never fails because the queue
+    changed.
     """
+    return await _stop_attempt(PauseOption.IMMEDIATE, attempt_uid, request, services, principal)
+
+
+async def _stop_attempt(
+    option: PauseOption, attempt_uid: str, request: Request, services: Services, principal: Principal
+) -> JSONResponse:
     key = require_idempotency_key(request)
 
-    async def action(tx: Transaction) -> StoredResponse:
-        record, revision = await tx.request_stop_now(
-            principal=principal.id, client_id=principal.client_id, attempt_uid=attempt_uid
+    async def stop(tx: Transaction) -> StoredResponse:
+        record, revision = await tx.request_stop(
+            principal=principal.id, client_id=principal.client_id, attempt_uid=attempt_uid, option=option
         )
         return _stored(202, AttemptView.from_record(record), revision)
 
-    return await run_idempotent(request, services, principal, key=key, body=None, revision=None, action=action)
+    return await run_idempotent(request, services, principal, key=key, body=None, revision=None, action=stop)
 
 
 @router.get(

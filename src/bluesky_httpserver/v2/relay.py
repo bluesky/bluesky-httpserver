@@ -164,9 +164,21 @@ class ManagerRelay(Protocol):
         ...
 
     async def re_pause(self, option: Literal["deferred", "immediate"]) -> None:
-        """Ask the running plan to pause, at its next checkpoint if ``deferred``."""
+        """Ask the running plan to pause, at its next checkpoint if ``deferred``; needs a running plan."""
+        ...
+
+    async def re_resume(self) -> None:
+        """Continue the paused plan; the manager is then ``executing_queue`` again."""
+        ...
+
+    async def re_stop(self) -> None:
+        """End the paused plan after its cleanup; its history entry then ends ``stopped``."""
         ...
 
     async def re_abort(self) -> None:
-        """Abort the paused plan; its history entry then ends ``aborted``."""
+        """Abort the paused plan after its cleanup; its history entry then ends ``aborted``."""
+        ...
+
+    async def re_halt(self) -> None:
+        """Halt the paused plan at once, without cleanup; its history entry then ends ``halted``."""
         ...

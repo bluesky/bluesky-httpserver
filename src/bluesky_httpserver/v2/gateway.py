@@ -6,21 +6,29 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
 from .catalog import Catalog, UnknownOperation
 from .relay import HistoryEntry, ManagerRelay, ManagerStatus, RelayRejected, RelayUnreachable
-from .store import AttemptRecord, AttemptState, OperationRecord, ReadTransaction, Store, Transaction
+from .store import (
+    AttemptRecord,
+    AttemptState,
+    EndAction,
+    OperationRecord,
+    PauseOption,
+    ReadTransaction,
+    Store,
+    Transaction,
+)
 
 logger = logging.getLogger(__name__)
 
 WorkerReachability = Literal["reachable", "unreachable", "not_controller_fronted"]
 EnvironmentPresence = Literal["present", "absent", "unknown"]
 CatalogState = Literal["compatible", "incompatible", "unavailable"]
-DispatchState = Literal["open", "blocked"]
-PauseOption = Literal["deferred", "immediate"]
+DispatchState = Literal["open", "blocked", "paused"]
 
 # ``failed`` history messages that do not prove the plan failed. The first is the A2 diagnostic of a dead
 # worker; the others are manager paths where the worker's real outcome is unknown, including a run request
@@ -66,7 +74,8 @@ class Readiness:
         ``compatible``; ``incompatible`` if a queued or live operation was validated against a descriptor the
         worker no longer offers; ``unavailable`` before the catalog is first loaded.
     dispatch : str
-        ``open``, or ``blocked`` until recovery is acknowledged.
+        ``open``; ``blocked`` until recovery is acknowledged; ``paused`` while the running operation is paused,
+        until it is resumed or ended.
     """
 
     worker: WorkerReachability
@@ -178,9 +187,13 @@ class WorkerGateway:
         self._blocked = False
         # Attempt uid -> monotonic time at which waiting for evidence of its outcome ends.
         self._deadlines: dict[str, float] = {}
-        # The pause sent for an attempt, and the attempt an abort was sent for, so each is sent once.
-        self._pause_sent: tuple[str, PauseOption] | None = None
-        self._abort_sent: str | None = None
+        # What was sent for the live attempt, so each request is sent once: the pause (with the time it was asked
+        # for and its option), the resume (with the time it was asked for) and the attempt an end was sent for.
+        self._pause_sent: tuple[str, int | None, PauseOption] | None = None
+        self._resume_sent: tuple[str, int] | None = None
+        self._end_sent: str | None = None
+        # Whether RE Manager was paused on the live attempt at the last step.
+        self._paused = False
         self._environment_opened_at: float | None = None
         # The live attempt's runs as RE Manager last reported them, and the run list uid they were read at.
         self._runs: tuple[str, tuple[str, ...]] | None = None
@@ -254,7 +267,14 @@ class WorkerGateway:
             catalog = "incompatible"
         else:
             catalog = "compatible"
-        return Readiness(worker, environment, catalog, "blocked" if self._blocked else "open")
+        dispatch: DispatchState
+        if self._blocked:
+            dispatch = "blocked"
+        elif self._paused:
+            dispatch = "paused"
+        else:
+            dispatch = "open"
+        return Readiness(worker, environment, catalog, dispatch)
 
     async def run(self) -> None:
         """Step until cancelled.
@@ -292,6 +312,7 @@ class WorkerGateway:
             )
 
         live, unknown, self._blocked, descriptors = await self._store.read(read)
+        self._paused = False
         self._deadlines = {
             uid: deadline
             for uid, deadline in self._deadlines.items()
@@ -430,8 +451,14 @@ class WorkerGateway:
             if status.running_item_uid == attempt.item_uid:
                 self._deadlines.pop(uid, None)
                 await self._refresh_runs(attempt, status)
-                if attempt.safe_stop_requested_at is not None or attempt.stop_now_requested_at is not None:
-                    await self._stop(attempt, status)
+                paused = status.manager_state == "paused"
+                self._paused = paused
+                if paused and attempt.paused_at is None:
+                    attempt, _ = await self._store.write(lambda tx: tx.mark_attempt_paused(attempt_uid=uid))
+                # After a stop, abort or halt the manager leaves ``paused`` while the plan ends: not a resume.
+                elif not paused and attempt.paused_at is not None and attempt.end_requested is None:
+                    attempt, _ = await self._store.write(lambda tx: tx.mark_attempt_resumed(attempt_uid=uid))
+                await self._steer(attempt, paused)
                 return
             logger.error(
                 "RE Manager is running item %s, but the controller dispatched %s",
@@ -464,37 +491,48 @@ class WorkerGateway:
             return
         self._runs, self._run_list_uid = (uid, runs), status.run_list_uid
 
-    async def _stop(self, attempt: AttemptRecord, status: ManagerStatus) -> None:
-        """Pause the plan, at its next checkpoint for a safe stop or at once for a stop now, then abort it.
+    async def _steer(self, attempt: AttemptRecord, paused: bool) -> None:
+        """Send RE Manager what the running attempt's requests ask for, each once.
 
-        A stop now requested after a safe stop sends the immediate pause as well.
+        While paused: the end asked for, else the resume asked for. While running: the pause asked for, which an
+        escalation to ``immediate`` sends again.
         """
         uid = attempt.attempt_uid
-        if status.manager_state == "paused":
-            if self._abort_sent == uid:
-                return
-            self._abort_sent = uid
-            try:
-                await self._relay.re_abort()
-            except RelayRejected as error:
-                self._abort_sent = None
-                logger.warning("RE Manager refused to abort attempt %s: %s", uid, error.message)
-            except RelayUnreachable:
-                self._abort_sent = None
-                raise
-            return
-        option: PauseOption = "immediate" if attempt.stop_now_requested_at is not None else "deferred"
-        if self._pause_sent in ((uid, option), (uid, "immediate")):
-            return
-        self._pause_sent = (uid, option)
+        if paused:
+            if attempt.end_requested is not None:
+                end = {
+                    EndAction.STOP: self._relay.re_stop,
+                    EndAction.ABORT: self._relay.re_abort,
+                    EndAction.HALT: self._relay.re_halt,
+                }[attempt.end_requested]
+                if self._end_sent != uid and await self._command(attempt.end_requested.value, uid, end):
+                    self._end_sent = uid
+            elif attempt.resume_requested_at is not None and attempt.pause_requested is None:
+                resume = (uid, attempt.resume_requested_at)
+                if resume != self._resume_sent and await self._command("resume", uid, self._relay.re_resume):
+                    # A pause asked for after this resume is a new one.
+                    self._resume_sent, self._pause_sent = resume, None
+        elif attempt.pause_requested is not None:
+            option = attempt.pause_requested
+            pause = (uid, attempt.pause_requested_at, option)
+            if pause != self._pause_sent and await self._command(
+                "pause", uid, lambda: self._relay.re_pause(option.value)
+            ):
+                # A resume asked for after this pause is a new one.
+                self._pause_sent, self._resume_sent = pause, None
+
+    async def _command(self, verb: str, uid: str, send: Callable[[], Awaitable[None]]) -> bool:
+        """Send one RE Manager command about attempt ``uid``; return whether RE Manager accepted it.
+
+        A refusal is logged. `RelayUnreachable` propagates: whether the command took effect is unknown, so it is
+        sent again at the next step.
+        """
         try:
-            await self._relay.re_pause(option)
+            await send()
         except RelayRejected as error:
-            self._pause_sent = None
-            logger.warning("RE Manager refused to pause attempt %s: %s", uid, error.message)
-        except RelayUnreachable:
-            self._pause_sent = None
-            raise
+            logger.warning("RE Manager refused to %s attempt %s: %s", verb, uid, error.message)
+            return False
+        return True
 
     async def _open_environment(self, status: ManagerStatus, now: float) -> None:
         if status.manager_state != "idle":
@@ -580,8 +618,10 @@ class WorkerGateway:
             self._runs = None
         if self._pause_sent is not None and self._pause_sent[0] == uid:
             self._pause_sent = None
-        if self._abort_sent == uid:
-            self._abort_sent = None
+        if self._resume_sent is not None and self._resume_sent[0] == uid:
+            self._resume_sent = None
+        if self._end_sent == uid:
+            self._end_sent = None
         if state is AttemptState.UNKNOWN:
             self._blocked = True
             logger.error("attempt %s is unknown: %s; nothing runs until recovery is acknowledged", uid, diagnostic)

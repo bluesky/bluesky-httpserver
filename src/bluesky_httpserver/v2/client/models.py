@@ -264,10 +264,18 @@ class Attempt(_View):
     """Why it ended as it did, if known."""
     traceback: str | None
     """Python traceback of the failure; None unless the worker reported one."""
-    safe_stop_requested_at: datetime | None
-    """When a safe stop was requested; None if none was."""
-    stop_now_requested_at: datetime | None
-    """When a stop-now was requested; None if none was."""
+    pause_requested: str | None
+    """Pause asked for and not yet satisfied by a resume: `deferred` or `immediate`."""
+    pause_requested_at: datetime | None
+    """When that pause was last asked for or escalated."""
+    resume_requested_at: datetime | None
+    """When a resume was asked for; None once RE Manager reports the operation running again."""
+    end_requested: str | None
+    """How a principal asked the paused operation to end: `stop`, `abort` or `halt`; once set, never changes."""
+    end_requested_at: datetime | None
+    """When the end was asked for."""
+    paused_at: datetime | None
+    """When RE Manager was last seen paused on the attempt; None while it runs."""
     current_run_uids: list[str] | None
     """Bluesky runs a running attempt has opened so far; None for an attempt that is not running, or whose runs
     RE Manager has not reported yet."""
@@ -323,5 +331,5 @@ class Readiness(_View):
     catalog: str
     """Whether queued operations match the worker's catalog; ready when `compatible`."""
     dispatch: str
-    """`blocked` after an attempt's outcome could not be proven, until recovery is acknowledged; ready when
-    `open`."""
+    """`blocked` after an attempt's outcome could not be proven, until recovery is acknowledged; `paused` while
+    the running operation is paused, until it is resumed or ended; ready when `open`."""

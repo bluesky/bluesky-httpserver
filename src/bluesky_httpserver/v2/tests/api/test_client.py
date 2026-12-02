@@ -622,11 +622,11 @@ async def test_stop_now_ends_the_active_execution(live: LiveController):
 
         # carol has the Operate role but not control.
         attempt = await carol.stop_now(active.live_attempt.attempt_uid)
-        assert attempt.stop_now_requested_at is not None and attempt.safe_stop_requested_at is None
+        assert (attempt.pause_requested, attempt.end_requested) == ("immediate", "abort")
         async with asyncio.timeout(10):
             while (await carol.active_execution()).queue_execution is not None:
                 await asyncio.sleep(0.02)
-        assert (await carol.attempt(attempt.attempt_uid)).stop_now_requested_at == attempt.stop_now_requested_at
+        assert (await carol.attempt(attempt.attempt_uid)).end_requested_at == attempt.end_requested_at
         assert (await carol.queue_execution(execution.queue_execution_uid)).state == "stopped"
         with pytest.raises(ApiError) as refused:
             await carol.stop_now(attempt.attempt_uid)

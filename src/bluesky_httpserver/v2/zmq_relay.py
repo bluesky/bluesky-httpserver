@@ -162,5 +162,14 @@ class ZmqManagerRelay:
     async def re_pause(self, option: Literal["deferred", "immediate"]) -> None:
         await self._call("re_pause", {"option": option})
 
+    async def re_resume(self) -> None:
+        await self._call("re_resume")
+
+    async def re_stop(self) -> None:
+        await self._call("re_stop")
+
     async def re_abort(self) -> None:
         await self._call("re_abort")
+
+    async def re_halt(self) -> None:
+        await self._call("re_halt")

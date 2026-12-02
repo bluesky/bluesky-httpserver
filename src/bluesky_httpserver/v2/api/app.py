@@ -30,7 +30,7 @@ the facility identity provider. Each role includes those above it.
 | Read | `QueueServer.Read` | every `GET` |
 | Propose | `QueueServer.Propose` | making, revising and withdrawing its own proposals |
 | Operate | `QueueServer.Operate` | taking control; with control, approving and rejecting proposals, editing and \
-starting the queue, and acknowledging recovery; stopping at any time |
+starting the queue, resuming a paused operation, and acknowledging recovery; pausing and stopping at any time |
 | Admin | `QueueServer.Admin` | suspending an identity or a client application |
 
 A request may use the lowest of: the role its identity holds; for a token acting for a person, the delegated
@@ -96,9 +96,14 @@ started. `GET /api/v2/active-execution` names the running queue execution and it
 - `POST /api/v2/attempts/{attempt_uid}/safe-stop` pauses the running operation at its next checkpoint and
   aborts it. A move or a wait in progress runs to its end first.
 - `POST /api/v2/attempts/{attempt_uid}/stop-now` pauses the running operation at once, interrupting a move or
-  a wait, and aborts it; it also escalates a safe stop that has not taken effect.
+  a wait, and aborts it; it also escalates a pause that has not landed.
 - After either, the queue execution stops once the operation ends, whatever its outcome. Neither can be
-  undone: no route pauses an operation to resume it later.
+  undone.
+- `POST /api/v2/attempts/{attempt_uid}/pause` pauses the running operation, at its next checkpoint (`deferred`)
+  or at once (`immediate`), and leaves it paused; `GET /ready` then reports `dispatch: paused`. `POST
+  .../resume` (Operate role, with control) continues it. `POST .../stop` ends it as a success, `POST .../abort`
+  as aborted, and `POST .../halt` without letting the plan clean up; each needs the pause to have landed
+  (`operation.paused`) and stops the queue execution once the operation ends.
 - `POST /api/v2/queue-executions/{queue_execution_uid}/stop` lets the current operation finish and then stops
   the queue execution; it takes `If-Match`. `POST /api/v2/queue-executions/{queue_execution_uid}/stop/cancel`
   (Operate role, with control) cancels a pending stop.

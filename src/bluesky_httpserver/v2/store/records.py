@@ -89,10 +89,17 @@ class EventType(StrEnum):
         An operation was stopped before finishing.
     OPERATION_UNKNOWN
         An operation's outcome could not be proven; its queue execution is blocked.
-    OPERATION_SAFE_STOP_REQUESTED
-        A principal asked for a live operation to be paused at its next checkpoint and aborted.
-    OPERATION_STOP_NOW_REQUESTED
-        A principal asked for a live operation to be paused at once and aborted.
+    OPERATION_PAUSE_REQUESTED
+        A principal asked for a live operation to be paused; ``option`` is ``deferred`` (at its next checkpoint)
+        or ``immediate`` (at once).
+    OPERATION_RESUME_REQUESTED
+        A principal asked for a paused operation to continue.
+    OPERATION_END_REQUESTED
+        A principal asked for an operation to end once paused; ``action`` is ``stop``, ``abort`` or ``halt``.
+    OPERATION_PAUSED
+        RE Manager reported a running operation paused.
+    OPERATION_RESUMED
+        RE Manager reported a paused operation running again.
     QUEUE_EXECUTION_STARTED
         The queue started running.
     QUEUE_EXECUTION_STOP_REQUESTED
@@ -139,8 +146,11 @@ class EventType(StrEnum):
     OPERATION_FAILED = "operation.failed"
     OPERATION_ABORTED = "operation.aborted"
     OPERATION_UNKNOWN = "operation.unknown"
-    OPERATION_SAFE_STOP_REQUESTED = "operation.safe_stop_requested"
-    OPERATION_STOP_NOW_REQUESTED = "operation.stop_now_requested"
+    OPERATION_PAUSE_REQUESTED = "operation.pause_requested"
+    OPERATION_RESUME_REQUESTED = "operation.resume_requested"
+    OPERATION_END_REQUESTED = "operation.end_requested"
+    OPERATION_PAUSED = "operation.paused"
+    OPERATION_RESUMED = "operation.resumed"
     QUEUE_EXECUTION_STARTED = "queue_execution.started"
     QUEUE_EXECUTION_STOP_REQUESTED = "queue_execution.stop_requested"
     QUEUE_EXECUTION_STOP_CANCELLED = "queue_execution.stop_cancelled"
@@ -226,6 +236,39 @@ class AttemptState(StrEnum):
     FAILED = "failed"
     ABORTED = "aborted"
     UNKNOWN = "unknown"
+
+
+class PauseOption(StrEnum):
+    """How soon a running plan pauses.
+
+    Attributes
+    ----------
+    DEFERRED
+        At the plan's next checkpoint; a move or a wait in progress runs to its end first.
+    IMMEDIATE
+        At once, interrupting a move or a wait; the stronger of the two.
+    """
+
+    DEFERRED = "deferred"
+    IMMEDIATE = "immediate"
+
+
+class EndAction(StrEnum):
+    """How a paused plan is ended.
+
+    Attributes
+    ----------
+    STOP
+        Ends it as a success, after its cleanup.
+    ABORT
+        Ends it as aborted, after its cleanup.
+    HALT
+        Ends it at once, without cleanup; it is recorded as aborted.
+    """
+
+    STOP = "stop"
+    ABORT = "abort"
+    HALT = "halt"
 
 
 class ProposalState(StrEnum):
@@ -505,10 +548,18 @@ class AttemptRecord:
         Why it ended as it did, if known.
     traceback : str or None
         Python traceback of the failure as the worker reported it; None if it reported none.
-    safe_stop_requested_at : int or None
-        When a principal asked for a safe stop; None if nobody did.
-    stop_now_requested_at : int or None
-        When a principal asked for an immediate stop; None if nobody did.
+    pause_requested : PauseOption or None
+        Pause asked for and not yet satisfied by a resume.
+    pause_requested_at : int or None
+        When that pause was last asked for or escalated.
+    resume_requested_at : int or None
+        Resume asked for and not yet observed.
+    end_requested : EndAction or None
+        How a principal asked the paused plan to end; once set, never changes.
+    end_requested_at : int or None
+        When the end was asked for.
+    paused_at : int or None
+        When RE Manager was last seen paused on this attempt; None while it runs.
     """
 
     attempt_uid: str
@@ -520,8 +571,12 @@ class AttemptRecord:
     item_uid: str | None
     diagnostic: str | None
     traceback: str | None
-    safe_stop_requested_at: int | None
-    stop_now_requested_at: int | None
+    pause_requested: PauseOption | None
+    pause_requested_at: int | None
+    resume_requested_at: int | None
+    end_requested: EndAction | None
+    end_requested_at: int | None
+    paused_at: int | None
 
 
 @dataclass(frozen=True)

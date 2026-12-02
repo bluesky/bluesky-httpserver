@@ -18,7 +18,7 @@ class Role(IntEnum):
         Make, revise and withdraw its own proposals.
     OPERATE
         Claim, release and take control; with control, approve and reject proposals, edit the queue, start a queue
-        execution and acknowledge recovery; stop at any time without control.
+        execution, resume a paused operation and acknowledge recovery; pause and stop at any time without control.
     ADMIN
         Suspend an identity or a client application, and lift the suspension.
     """

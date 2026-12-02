@@ -9,11 +9,13 @@ from bluesky_httpserver.v2.store import (
     AttemptNotLive,
     AttemptState,
     DispatchBlocked,
+    EndAction,
     EventType,
     FailurePolicy,
     InvalidAttemptTransition,
     NotBlocked,
     OperationState,
+    PauseOption,
     QueueExecutionRecord,
     QueueExecutionState,
     Store,
@@ -122,14 +124,8 @@ async def test_late_evidence_resolves_unknown_attempt_but_not_the_block(store):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("method", "field", "event_type"),
-    [
-        ("request_safe_stop", "safe_stop_requested_at", EventType.OPERATION_SAFE_STOP_REQUESTED),
-        ("request_stop_now", "stop_now_requested_at", EventType.OPERATION_STOP_NOW_REQUESTED),
-    ],
-)
-async def test_stop_request(store, clock, method, field, event_type):
+@pytest.mark.parametrize("option", list(PauseOption))
+async def test_stop_request(store, clock, option):
     _, revision = await submit(store, 0)
     await start(store, revision)
     attempt, _, _ = await claimed(store)
@@ -137,22 +133,27 @@ async def test_stop_request(store, clock, method, field, event_type):
 
     # Alice holds control; a stop needs none, so bob may ask.
     def request(principal: str = "bob"):
-        return store.write(lambda tx: getattr(tx, method)(principal=principal, client_id=CLIENT, attempt_uid=uid))
+        return store.write(
+            lambda tx: tx.request_stop(principal=principal, client_id=CLIENT, attempt_uid=uid, option=option)
+        )
 
     revision, count = await revision_and_event_count(store)
     requested, new_revision = await request()
-    assert getattr(requested, field) == clock.now
+    assert (requested.pause_requested, requested.pause_requested_at) == (option, clock.now)
+    assert (requested.end_requested, requested.end_requested_at) == (EndAction.ABORT, clock.now)
     assert requested.state is AttemptState.CLAIMED
     assert new_revision == revision + 1
     events = await store.events_after(0)
-    assert len(events) == count + 1
-    assert events[-1].event_type is event_type
-    assert (events[-1].actor_id, events[-1].attempt_uid) == ("bob", uid)
+    assert [(e.event_type, e.payload) for e in events[count:]] == [
+        (EventType.OPERATION_PAUSE_REQUESTED, {"option": option.value}),
+        (EventType.OPERATION_END_REQUESTED, {"action": "abort"}),
+    ]
+    assert {(e.actor_id, e.attempt_uid, e.queue_revision) for e in events[count:]} == {("bob", uid, new_revision)}
 
     clock.advance(1)
     again, again_revision = await request("alice")
-    assert (getattr(again, field), again_revision) == (getattr(requested, field), new_revision)
-    assert await revision_and_event_count(store) == (new_revision, count + 1)
+    assert (again, again_revision) == (requested, new_revision)
+    assert await revision_and_event_count(store) == (new_revision, count + 2)
 
     await finish(store, uid, AttemptState.ABORTED)
     with pytest.raises(AttemptNotLive) as exc_info:
@@ -161,16 +162,18 @@ async def test_stop_request(store, clock, method, field, event_type):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("method", ["request_safe_stop", "request_stop_now"])
+@pytest.mark.parametrize("option", list(PauseOption))
 @pytest.mark.parametrize("outcome", [AttemptState.SUCCEEDED, AttemptState.FAILED])
-async def test_stop_request_stops_the_execution_whatever_the_outcome(store, method, outcome):
+async def test_stop_request_stops_the_execution_whatever_the_outcome(store, option, outcome):
     # Under continue_on_failure, neither outcome would stop the execution by itself.
     _, _ = await submit(store, 0)
     b, revision = await submit(store, 1)
     started, _ = await start(store, revision, FailurePolicy.CONTINUE_ON_FAILURE)
     attempt, _, _ = await claimed(store)
     await store.write(
-        lambda tx: getattr(tx, method)(principal="bob", client_id=CLIENT, attempt_uid=attempt.attempt_uid)
+        lambda tx: tx.request_stop(
+            principal="bob", client_id=CLIENT, attempt_uid=attempt.attempt_uid, option=option
+        )
     )
 
     await finish(store, attempt.attempt_uid, outcome)

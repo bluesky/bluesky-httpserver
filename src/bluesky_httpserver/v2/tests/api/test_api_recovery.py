@@ -22,7 +22,7 @@ async def start(client: httpx.AsyncClient, revision: int) -> httpx.Response:
     return await client.post(EXECUTIONS, json={}, headers=headers("alice", if_match=revision, key=new_key()))
 
 
-async def stop_attempt(client: httpx.AsyncClient, route: str, attempt_uid: str, token: str) -> httpx.Response:
+async def attempt_request(client: httpx.AsyncClient, route: str, attempt_uid: str, token: str) -> httpx.Response:
     return await client.post(f"/api/v2/attempts/{attempt_uid}/{route}", headers=headers(token, key=new_key()))
 
 
@@ -62,29 +62,70 @@ def error_code(response: httpx.Response) -> str:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("route", "field"), [("safe-stop", "safe_stop_requested_at"), ("stop-now", "stop_now_requested_at")]
-)
-async def test_stop_attempt(client, relay, worker, route, field):
+@pytest.mark.parametrize(("route", "option"), [("safe-stop", "deferred"), ("stop-now", "immediate")])
+async def test_stop_attempt(client, relay, worker, route, option):
     a = await dispatched(client, worker)
     # Carol has the Operate role but not control, which alice holds: a stop needs only the role.
-    response = await stop_attempt(client, route, a, "carol")
+    response = await attempt_request(client, route, a, "carol")
     assert response.status_code == 202
     assert response.headers["ETag"]
-    assert response.json()[field].endswith("Z")
+    body = response.json()
+    assert (body["pause_requested"], body["end_requested"]) == (option, "abort")
+    assert body["end_requested_at"].endswith("Z")
 
-    forbidden = await stop_attempt(client, route, a, "bob")
+    forbidden = await attempt_request(client, route, a, "bob")
     assert forbidden.status_code == 403
     assert error_code(forbidden) == "insufficient_role"
     assert forbidden.json()["error"]["details"]["required_role"] == "QueueServer.Operate"
 
-    missing = await stop_attempt(client, route, "no-such-attempt", "alice")
+    missing = await attempt_request(client, route, "no-such-attempt", "alice")
     assert (missing.status_code, error_code(missing)) == (404, "not_found")
 
     relay.finish_running("completed")
     await worker.step()
-    ended = await stop_attempt(client, route, a, "alice")
+    ended = await attempt_request(client, route, a, "alice")
     assert (ended.status_code, error_code(ended)) == (409, "attempt_not_live")
+
+
+@pytest.mark.asyncio
+async def test_pause_resume_and_end(client, relay, worker):
+    a = await dispatched(client, worker)
+    relay.deferred_pause_lands = False
+    pausing = await client.post(
+        f"/api/v2/attempts/{a}/pause", json={"option": "deferred"}, headers=headers("carol", key=new_key())
+    )
+    assert (pausing.status_code, pausing.json()["pause_requested"]) == (202, "deferred")
+    await worker.step()
+    early = await attempt_request(client, "abort", a, "carol")
+    assert (early.status_code, error_code(early)) == (409, "attempt_not_paused")
+
+    escalated = await client.post(
+        f"/api/v2/attempts/{a}/pause", json={"option": "immediate"}, headers=headers("carol", key=new_key())
+    )
+    assert escalated.json()["pause_requested"] == "immediate"
+    await worker.step()
+    await worker.step()
+    ready = await client.get("/ready")
+    assert (ready.status_code, ready.json()["dispatch"]) == (503, "paused")
+
+    refused = await attempt_request(client, "resume", a, "carol")
+    assert (refused.status_code, error_code(refused)) == (403, "control_required")
+    resuming = await attempt_request(client, "resume", a, "alice")
+    assert (resuming.status_code, resuming.json()["pause_requested"]) == (202, None)
+    assert resuming.json()["resume_requested_at"].endswith("Z")
+
+    # An end asked for before the resume is sent supersedes it, and stands.
+    stopping = await attempt_request(client, "stop", a, "carol")
+    assert (stopping.status_code, stopping.json()["end_requested"]) == (202, "stop")
+    assert stopping.json()["resume_requested_at"] is None
+    for route in ("resume", "halt"):
+        ending = await attempt_request(client, route, a, "alice")
+        assert (ending.status_code, error_code(ending)) == (409, "attempt_ending")
+    await worker.step()
+    await worker.step()
+    stopped = (await client.get(f"/api/v2/attempts/{a}", headers=headers("reader"))).json()
+    assert stopped["state"] == "succeeded"
+    assert (await client.get("/ready")).json()["dispatch"] == "open"
 
 
 @pytest.mark.asyncio
