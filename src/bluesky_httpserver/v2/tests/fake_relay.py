@@ -86,12 +86,14 @@ class FakeRelay:
             raise RelayUnreachable("item_execute")
         return item_uid
 
-    def finish_running(self, exit_status: str, msg: str = "", run_uids: Sequence[str] = ()) -> None:
+    def finish_running(
+        self, exit_status: str, msg: str = "", run_uids: Sequence[str] = (), traceback: str = ""
+    ) -> None:
         """End the running item as the manager does: record it in the history, then go idle."""
         item_uid = self.state.running_item_uid
         assert item_uid is not None, "no item is running"
         self.history_entries.append(
-            HistoryEntry(item_uid, self._running_attempt_uid, exit_status, msg, tuple(run_uids))
+            HistoryEntry(item_uid, self._running_attempt_uid, exit_status, msg, tuple(run_uids), traceback)
         )
         self._running_attempt_uid = None
         self.run_uids = []

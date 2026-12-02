@@ -494,6 +494,8 @@ class AttemptRecord:
         The manager's identifier for the running item, once started.
     diagnostic : str or None
         Why it ended as it did, if known.
+    traceback : str or None
+        Python traceback of the failure as the worker reported it; None if it reported none.
     safe_stop_requested_at : int or None
         When a principal asked for a safe stop; None if nobody did.
     stop_now_requested_at : int or None
@@ -508,6 +510,7 @@ class AttemptRecord:
     updated_at: int
     item_uid: str | None
     diagnostic: str | None
+    traceback: str | None
     safe_stop_requested_at: int | None
     stop_now_requested_at: int | None
 

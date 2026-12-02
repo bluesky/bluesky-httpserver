@@ -90,6 +90,8 @@ class HistoryEntry:
         The manager's explanation; empty if it gave none.
     run_uids : tuple of str
         Bluesky runs the item produced.
+    traceback : str
+        Python traceback the worker reported; empty if none.
     """
 
     item_uid: str
@@ -97,6 +99,7 @@ class HistoryEntry:
     exit_status: str
     msg: str
     run_uids: tuple[str, ...]
+    traceback: str
 
 
 @dataclass(frozen=True)

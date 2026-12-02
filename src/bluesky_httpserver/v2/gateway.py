@@ -399,6 +399,7 @@ class WorkerGateway:
                 state=state,
                 item_uid=entry.item_uid,
                 diagnostic=diagnostic,
+                traceback=entry.traceback or None,
                 run_uids=entry.run_uids,
             )
         )
@@ -410,7 +411,14 @@ class WorkerGateway:
         entry = self._entry(attempt)
         if entry is not None:
             state, diagnostic = _outcome(entry)
-            await self._finish(attempt, state, diagnostic, entry.run_uids, item_uid=entry.item_uid)
+            await self._finish(
+                attempt,
+                state,
+                diagnostic,
+                entry.run_uids,
+                item_uid=entry.item_uid,
+                traceback=entry.traceback or None,
+            )
             return
         if not status.worker_environment_exists:
             await self._mark_unknown(
@@ -554,6 +562,7 @@ class WorkerGateway:
         run_uids: Sequence[str] = (),
         *,
         item_uid: str | None = None,
+        traceback: str | None = None,
     ) -> None:
         """Record how a live attempt ended; ``item_uid`` first marks a claimed attempt running."""
         uid = attempt.attempt_uid
@@ -561,7 +570,9 @@ class WorkerGateway:
         async def write(tx: Transaction) -> None:
             if item_uid is not None and attempt.state is AttemptState.CLAIMED:
                 await tx.mark_attempt_running(attempt_uid=uid, item_uid=item_uid)
-            await tx.finish_attempt(attempt_uid=uid, state=state, diagnostic=diagnostic, run_uids=run_uids)
+            await tx.finish_attempt(
+                attempt_uid=uid, state=state, diagnostic=diagnostic, traceback=traceback, run_uids=run_uids
+            )
 
         await self._store.write(write)
         self._deadlines.pop(uid, None)

@@ -258,6 +258,8 @@ class Attempt(_View):
     """The manager's identifier for the running item, once started."""
     diagnostic: str | None
     """Why it ended as it did, if known."""
+    traceback: str | None
+    """Python traceback of the failure; None unless the worker reported one."""
     safe_stop_requested_at: datetime | None
     """When a safe stop was requested; None if none was."""
     stop_now_requested_at: datetime | None

@@ -50,12 +50,22 @@ def plans_allowed(*operations: tuple[str, str, str]) -> dict[str, Any]:
     return {"success": True, "msg": "", "plans_allowed": plans, "plans_allowed_uid": "allowed-1"}
 
 
-def history_item(item_uid: str, meta: Any, exit_status: str, msg: str = "", run_uids: list[str] | None = None):
-    result = {"exit_status": exit_status, "msg": msg, "run_uids": run_uids or [], "traceback": ""}
+def history_item(
+    item_uid: str,
+    meta: Any,
+    exit_status: str,
+    msg: str = "",
+    run_uids: list[str] | None = None,
+    traceback: str = "",
+):
+    result = {"exit_status": exit_status, "msg": msg, "run_uids": run_uids or [], "traceback": traceback}
     item: dict[str, Any] = {"item_uid": item_uid, "name": "count", "result": result}
     if meta is not None:
         item["meta"] = meta
     return item
+
+
+TRACEBACK = 'Traceback (most recent call last):\n  File "plan.py", line 1, in count\nValueError: boom\n'
 
 
 class FakeManager:
@@ -118,7 +128,14 @@ async def test_reads_status_catalog_history_and_runs(manager, relay):
             "items": [
                 history_item("item-0", [{"note": "from another client"}], "completed"),
                 history_item("item-1", None, "stopped"),
-                history_item("item-2", {"attempt_uid": "attempt-2"}, "failed", "boom", ["run-a", "run-b"]),
+                history_item(
+                    "item-2",
+                    {"attempt_uid": "attempt-2"},
+                    "failed",
+                    "boom",
+                    ["run-a", "run-b"],
+                    TRACEBACK,
+                ),
             ],
         },
         "re_runs": {
@@ -142,9 +159,9 @@ async def test_reads_status_catalog_history_and_runs(manager, relay):
     history = await relay.history()
     assert history.uid == "history-2"
     assert history.entries == (
-        HistoryEntry("item-0", None, "completed", "", ()),
-        HistoryEntry("item-1", None, "stopped", "", ()),
-        HistoryEntry("item-2", "attempt-2", "failed", "boom", ("run-a", "run-b")),
+        HistoryEntry("item-0", None, "completed", "", (), ""),
+        HistoryEntry("item-1", None, "stopped", "", (), ""),
+        HistoryEntry("item-2", "attempt-2", "failed", "boom", ("run-a", "run-b"), TRACEBACK),
     )
 
     assert await relay.runs() == ("run-c", "run-d")

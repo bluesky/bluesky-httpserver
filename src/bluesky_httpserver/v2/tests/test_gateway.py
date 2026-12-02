@@ -190,6 +190,22 @@ async def test_history_entry_decides_the_outcome(
 
 
 @pytest.mark.asyncio
+async def test_a_failure_records_its_traceback(store, relay, gateway):
+    await queue_and_start(store, count=2, policy=FailurePolicy.CONTINUE_ON_FAILURE)
+    traceback = "Traceback (most recent call last):\n  ...\nValueError: boom\n"
+    await gateway.step()
+    relay.finish_running("failed", "boom", traceback=traceback)
+    await gateway.step()
+    await gateway.step()
+    relay.finish_running("completed")
+    await gateway.step()
+
+    failed, completed = await attempts(store)
+    assert (failed.state, failed.diagnostic, failed.traceback) == (AttemptState.FAILED, "boom", traceback)
+    assert (completed.state, completed.traceback) == (AttemptState.SUCCEEDED, None)
+
+
+@pytest.mark.asyncio
 async def test_refused_execute_fails_the_attempt(store, relay, gateway):
     _, x = await queue_and_start(store)
     relay.execute_fault = "reject"
@@ -273,7 +289,7 @@ async def test_lost_execute_reply_is_resolved_by_history(store, relay, gateway, 
 async def test_claimed_attempt_at_startup_is_resolved_by_history(store, relay, gateway):
     await queue_and_start(store)
     a, _, _ = await claimed(store)
-    relay.history_entries.append(HistoryEntry("item-9", a.attempt_uid, "completed", "", ()))
+    relay.history_entries.append(HistoryEntry("item-9", a.attempt_uid, "completed", "", (), ""))
     set_state(relay, plan_history_uid="history-1")
     await gateway.step()
     a = await only_attempt(store)

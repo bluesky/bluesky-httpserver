@@ -215,6 +215,7 @@ def _row_to_attempt(row: sqlite3.Row) -> AttemptRecord:
         updated_at=row["updated_at"],
         item_uid=row["item_uid"],
         diagnostic=row["diagnostic"],
+        traceback=row["traceback"],
         safe_stop_requested_at=row["safe_stop_requested_at"],
         stop_now_requested_at=row["stop_now_requested_at"],
     )
@@ -1846,6 +1847,7 @@ class Transaction(ReadTransaction):
         attempt_uid: str,
         state: AttemptState,
         diagnostic: str | None = None,
+        traceback: str | None = None,
         run_uids: Sequence[str] = (),
     ) -> tuple[AttemptRecord, int]:
         """Record how a claimed or running attempt ended, and end or block its execution accordingly.
@@ -1863,6 +1865,8 @@ class Transaction(ReadTransaction):
             ``succeeded``, ``failed``, ``aborted`` or ``unknown``; the operation ends in the same state.
         diagnostic : str or None, optional
             Why it ended as it did.
+        traceback : str or None, optional
+            Python traceback of the failure, as the worker reported it.
         run_uids : sequence of str, optional
             Bluesky runs the attempt produced; recorded in the event.
 
@@ -1890,8 +1894,8 @@ class Transaction(ReadTransaction):
         if attempt.state not in (AttemptState.CLAIMED, AttemptState.RUNNING):
             raise InvalidAttemptTransition(attempt_uid, attempt.state, state)
         await self._conn.execute(
-            "UPDATE attempts SET state=?, diagnostic=?, updated_at=? WHERE attempt_uid=?",
-            (state.value, diagnostic, self._now, attempt_uid),
+            "UPDATE attempts SET state=?, diagnostic=?, traceback=?, updated_at=? WHERE attempt_uid=?",
+            (state.value, diagnostic, traceback, self._now, attempt_uid),
         )
         await self._set_operation_state(attempt.operation_uid, OperationState(state.value))
         revision = await self._bump_revision()
@@ -1929,6 +1933,7 @@ class Transaction(ReadTransaction):
         state: AttemptState,
         item_uid: str | None,
         diagnostic: str | None = None,
+        traceback: str | None = None,
         run_uids: Sequence[str] = (),
     ) -> tuple[AttemptRecord, int]:
         """Record the outcome the manager later proved for an ``unknown`` attempt.
@@ -1945,6 +1950,8 @@ class Transaction(ReadTransaction):
             The manager's identifier for the item; recorded if the attempt has none yet.
         diagnostic : str or None, optional
             Why it ended as it did.
+        traceback : str or None, optional
+            Python traceback of the failure, as the worker reported it.
         run_uids : sequence of str, optional
             Bluesky runs the attempt produced; recorded in the event.
 
@@ -1971,9 +1978,9 @@ class Transaction(ReadTransaction):
         if attempt.state is not AttemptState.UNKNOWN:
             raise InvalidAttemptTransition(attempt_uid, attempt.state, state)
         await self._conn.execute(
-            "UPDATE attempts SET state=?, diagnostic=?, item_uid=COALESCE(item_uid, ?), updated_at=?"
-            " WHERE attempt_uid=?",
-            (state.value, diagnostic, item_uid, self._now, attempt_uid),
+            "UPDATE attempts SET state=?, diagnostic=?, traceback=?, item_uid=COALESCE(item_uid, ?),"
+            " updated_at=? WHERE attempt_uid=?",
+            (state.value, diagnostic, traceback, item_uid, self._now, attempt_uid),
         )
         await self._set_operation_state(attempt.operation_uid, OperationState(state.value))
         revision = await self._bump_revision()

@@ -125,3 +125,18 @@ async def test_running_attempt_shows_its_runs(client, relay, worker):
     await worker.step()
     finished = (await client.get(attempt, headers=headers("reader"))).json()
     assert (finished["state"], finished["current_run_uids"]) == ("succeeded", None)
+
+
+@pytest.mark.asyncio
+async def test_failed_attempt_shows_its_traceback(client, relay, worker):
+    await submit(client, 0)
+    await start(client, 1)
+    await worker.step()
+    ((item, _, _),) = relay.executed
+    traceback = "Traceback (most recent call last):\n  ...\nValueError: boom\n"
+    relay.finish_running("failed", "boom", traceback=traceback)
+    await worker.step()
+    failed = (
+        await client.get(f"/api/v2/attempts/{item['meta']['attempt_uid']}", headers=headers("reader"))
+    ).json()
+    assert (failed["state"], failed["diagnostic"], failed["traceback"]) == ("failed", "boom", traceback)

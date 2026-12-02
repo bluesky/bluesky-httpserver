@@ -434,6 +434,8 @@ class AttemptView(_Model):
     """The manager's identifier for the running item, once started."""
     diagnostic: str | None
     """Why it ended as it did, if known."""
+    traceback: str | None
+    """Python traceback of the failure; null unless the worker reported one."""
     safe_stop_requested_at: datetime | None
     """When a safe stop was requested; null if none was."""
     stop_now_requested_at: datetime | None
@@ -454,6 +456,7 @@ class AttemptView(_Model):
             updated_at=utc(record.updated_at),
             item_uid=record.item_uid,
             diagnostic=record.diagnostic,
+            traceback=record.traceback,
             safe_stop_requested_at=(
                 None if record.safe_stop_requested_at is None else utc(record.safe_stop_requested_at)
             ),

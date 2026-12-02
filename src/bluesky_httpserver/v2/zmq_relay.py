@@ -146,6 +146,7 @@ class ZmqManagerRelay:
                     exit_status=result["exit_status"],
                     msg=result["msg"],
                     run_uids=tuple(result["run_uids"]),
+                    traceback=result["traceback"],
                 )
             )
         return History(reply["plan_history_uid"], tuple(entries))
