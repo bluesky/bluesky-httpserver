@@ -159,6 +159,12 @@ class ZmqManagerRelay:
     async def environment_open(self) -> None:
         await self._call("environment_open")
 
+    async def environment_close(self) -> None:
+        await self._call("environment_close")
+
+    async def environment_destroy(self) -> None:
+        await self._call("environment_destroy")
+
     async def re_pause(self, option: Literal["deferred", "immediate"]) -> None:
         await self._call("re_pause", {"option": option})
 

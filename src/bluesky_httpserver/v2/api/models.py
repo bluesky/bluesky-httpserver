@@ -35,6 +35,7 @@ from ..store import (
     QueueSnapshot,
     SuspensionKind,
     SuspensionRecord,
+    WorkerRecord,
 )
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -110,6 +111,13 @@ class SuspensionLift(_RequestBody):
     """Whether `subject` is an identity or a client application."""
     subject: str = Field(min_length=1, max_length=255)
     """The suspended principal or client application."""
+
+
+class WorkerDestruction(_RequestBody):
+    """Kill the worker as a last resort."""
+
+    note: _Note
+    """Why; recorded in the `worker.destroy_requested` event."""
 
 
 class RecoveryAcknowledgement(_RequestBody):
@@ -407,6 +415,19 @@ class SuspensionList(_Model):
     """The suspensions; empty when nothing is suspended."""
 
 
+class WorkerView(_Model):
+    """What operators asked of the worker environment."""
+
+    held_closed: bool
+    """Whether the environment is held closed: the controller closes it once idle and does not reopen it."""
+    destroy_requested_at: datetime | None
+    """When a destroy of the worker was asked for; null once RE Manager reports it gone, or if none was."""
+
+    @classmethod
+    def from_record(cls, record: WorkerRecord) -> WorkerView:
+        return cls(held_closed=record.held_closed, destroy_requested_at=_optional_utc(record.destroy_requested_at))
+
+
 class IdentityView(_Model):
     """Who the caller is, and what its requests may do."""
 
@@ -650,8 +671,8 @@ class ReadinessView(_Model):
     """Whether RE Manager answers and refuses queue control from anyone but the controller; ready when
     `reachable`."""
     environment: EnvironmentPresence
-    """Whether the worker environment is open; `unknown` while RE Manager is unreachable. Ready when
-    `present`."""
+    """Whether the worker environment is open; `unknown` while RE Manager is unreachable, `destroying` while a
+    destroy of the worker is pending, `closed` while operators hold it closed. Ready when `present`."""
     catalog: CatalogState
     """`incompatible` if a queued or live operation was validated against a descriptor the worker no longer
     offers; `unavailable` before the catalog is first loaded. Ready when `compatible`."""

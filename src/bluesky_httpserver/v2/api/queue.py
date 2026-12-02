@@ -634,7 +634,9 @@ async def get_queue_execution(
     tags=["executions"],
     response_model=QueueExecutionView,
     status_code=201,
-    responses=queue_edit_responses(201, "invalid_request", "execution_active", "queue_empty", "dispatch_blocked"),
+    responses=queue_edit_responses(
+        201, "invalid_request", "execution_active", "queue_empty", "dispatch_blocked", "worker_closed"
+    ),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def start_queue_execution(

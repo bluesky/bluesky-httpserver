@@ -453,3 +453,66 @@ async def test_pause_resume_then_stop(re_manager, db_path):
     finally:
         relay.close()
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_destroy_makes_the_running_operation_unknown(re_manager, db_path):
+    """Destroying the worker under a running count leaves its outcome unproven: the operation becomes unknown
+    and dispatch blocks until recovery is acknowledged, after which the controller reopens the environment."""
+    store = await Store.open(db_path)
+    relay = ZmqManagerRelay(re_manager.control, re_manager.info, timeout_seconds=5.0)
+    try:
+        gateway = WorkerGateway(store=store, relay=relay, user_group="primary", poll_seconds=60)
+        task = asyncio.create_task(gateway.run())
+        try:
+            await wait_until(lambda: gateway.readiness().ready, "the controller to be ready")
+            descriptor = gateway.catalog().descriptor("demo.count", "1")
+            await claim_control(store)
+            _, revision = await store.write(
+                lambda tx: tx.submit(
+                    principal="alice",
+                    client_id=CLIENT,
+                    expected_revision=0,
+                    operation_id="demo.count",
+                    operation_version="1",
+                    parameters={"detectors": ["primary"], "num": 2, "delay": 30},
+                    descriptor_sha256=descriptor.sha256,
+                )
+            )
+            await start(store, revision)
+            async with asyncio.timeout(60):
+                (*_, running) = await events_until(store, EventType.OPERATION_RUNNING)
+            attempt_uid = running.attempt_uid
+            assert attempt_uid is not None
+
+            await store.write(lambda tx: tx.request_worker_destroy(principal="bob", client_id=CLIENT, note="hung"))
+            async with asyncio.timeout(30):
+                events = await events_until(store, EventType.OPERATION_UNKNOWN, running.event_id)
+                if EventType.WORKER_DESTROYED not in {event.event_type for event in events}:
+                    await events_until(store, EventType.WORKER_DESTROYED, events[-1].event_id)
+
+            (item,) = request(re_manager.control, "history_get")["items"]
+            assert (item["result"]["exit_status"], item["result"]["msg"]) == (
+                "failed",
+                "RE Worker environment was destroyed",
+            )
+            revision = await store.read(lambda tx: tx.revision())
+            await store.write(
+                lambda tx: tx.acknowledge_recovery(
+                    principal="alice",
+                    client_id=CLIENT,
+                    expected_revision=revision,
+                    note="worker destroyed",
+                    fence=gateway.fence_evidence,
+                )
+            )
+            await wait_until(lambda: gateway.readiness().ready, "the controller to reopen the environment", 120)
+        finally:
+            task.cancel()
+            await asyncio.wait([task])
+
+        attempt = await store.read(lambda tx: tx.attempt(attempt_uid))
+        assert (attempt.state, attempt.item_uid) == (AttemptState.UNKNOWN, item["item_uid"])
+    finally:
+        relay.close()
+        await store.close()

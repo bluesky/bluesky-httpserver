@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from ..._version import __version__
-from . import access, control, events, proposals, queue
+from . import access, control, events, proposals, queue, worker
 from .dependencies import ReadPrincipal, ServicesDep
 from .errors import install_error_handlers
 from .middleware import RequestIdMiddleware
@@ -30,7 +30,8 @@ the facility identity provider. Each role includes those above it.
 | Read | `QueueServer.Read` | every `GET` |
 | Propose | `QueueServer.Propose` | making, revising and withdrawing its own proposals |
 | Operate | `QueueServer.Operate` | taking control; with control, approving and rejecting proposals, editing and \
-starting the queue, resuming a paused operation, and acknowledging recovery; pausing and stopping at any time |
+starting the queue, resuming a paused operation, closing and reopening the worker environment, and acknowledging \
+recovery; pausing, stopping and destroying the worker at any time |
 | Admin | `QueueServer.Admin` | suspending an identity or a client application |
 
 A request may use the lowest of: the role its identity holds; for a token acting for a person, the delegated
@@ -111,6 +112,10 @@ started. `GET /api/v2/active-execution` names the running queue execution and it
   the operation becomes `unknown` and nothing more runs: starting a queue execution is refused with 409
   `dispatch_blocked`. Once RE Manager reports nothing running, `POST /api/v2/recovery/acknowledge` (Operate
   role, with control) clears the block; queued operations stay queued.
+- `POST /api/v2/worker/destroy` with a note kills the worker as a last resort: the running operation becomes
+  `unknown` and dispatch blocks until recovery is acknowledged. `POST /api/v2/worker/close` (Operate role, with
+  control, while nothing runs) holds the worker environment closed, and `POST /api/v2/worker/open` lets the
+  controller reopen it.
 - `GET /ready` says whether work can run now, and if not, why.
 
 ## Access
@@ -144,6 +149,11 @@ _TAGS = [
     {
         "name": "access",
         "description": "The caller's identity, and suspensions of identities and client applications.",
+    },
+    {
+        "name": "worker",
+        "description": "The worker environment: holding it closed for maintenance, reopening it, and destroying it"
+        " as a last resort.",
     },
     {"name": "health", "description": "Liveness and readiness; need no token."},
 ]
@@ -210,4 +220,5 @@ def create_app(lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]])
     app.include_router(proposals.router, prefix="/api/v2")
     app.include_router(events.router, prefix="/api/v2")
     app.include_router(access.router, prefix="/api/v2")
+    app.include_router(worker.router, prefix="/api/v2")
     return app

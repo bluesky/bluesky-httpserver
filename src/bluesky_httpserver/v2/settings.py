@@ -127,7 +127,7 @@ class GatewaySettings(_Section):
     poll_seconds: float = Field(default=1.0, gt=0)
     """Longest wait between steps of the gateway."""
     environment_retry_seconds: float = Field(default=30.0, gt=0)
-    """Shortest interval between requests to open the worker environment."""
+    """Shortest interval between requests to open, to close or to destroy the worker environment."""
 
 
 class ManagerSettings(_Section):

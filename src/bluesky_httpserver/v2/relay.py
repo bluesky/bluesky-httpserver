@@ -163,6 +163,18 @@ class ManagerRelay(Protocol):
         """Start opening the worker environment; needs an idle manager without one."""
         ...
 
+    async def environment_close(self) -> None:
+        """Start closing the worker environment; needs an idle manager with one."""
+        ...
+
+    async def environment_destroy(self) -> None:
+        """Start killing the worker, whatever it runs; needs an environment, open or being opened.
+
+        A running item's history entry then ends ``failed`` with ``RE Worker environment was destroyed``; the
+        manager ends ``idle`` without an environment.
+        """
+        ...
+
     async def re_pause(self, option: Literal["deferred", "immediate"]) -> None:
         """Ask the running plan to pause, at its next checkpoint if ``deferred``; needs a running plan."""
         ...

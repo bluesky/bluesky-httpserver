@@ -2,8 +2,8 @@
 
 Every successful change is one SQLite transaction holding the domain change and its events. Every change of the
 queue, its operations, executions or attempts bumps ``queue_revision`` exactly once and stamps its events with the
-new revision. Changes of control and of access, and changes of proposals other than approval, stamp theirs with
-the current revision. A rejected change writes nothing.
+new revision. Changes of control, of access and of the worker environment, and changes of proposals other than
+approval, stamp theirs with the current revision. A rejected change writes nothing.
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ from .errors import (
     StaleRevision,
     StoreError,
     SuspensionNotFound,
+    WorkerHeldClosed,
 )
 from .files import applied_version, check_application_id, lock_store, store_paths
 from .migrations import APPLICATION_ID, MIGRATIONS, Migration
@@ -77,6 +78,7 @@ from .records import (
     StoredResponse,
     SuspensionKind,
     SuspensionRecord,
+    WorkerRecord,
 )
 
 T = TypeVar("T")
@@ -854,6 +856,12 @@ class ReadTransaction:
             " WHERE state IN ('queued', 'claimed', 'running') ORDER BY 1, 2, 3",
         )
         return [(row[0], row[1], row[2]) for row in rows]
+
+    async def worker(self) -> WorkerRecord:
+        """Return what operators asked of the worker environment."""
+        self._require_active()
+        row = await _fetchrow(self._conn, "SELECT held_closed, destroy_requested_at FROM worker WHERE singleton=1")
+        return WorkerRecord(held_closed=bool(row["held_closed"]), destroy_requested_at=row["destroy_requested_at"])
 
     async def revision(self) -> int:
         """Return the current queue revision."""
@@ -1843,6 +1851,8 @@ class Transaction(ReadTransaction):
             An execution is blocked until recovery is acknowledged.
         QueueEmpty
             No operation is queued and ``keep_open`` is false.
+        WorkerHeldClosed
+            The worker environment is held closed.
         """
         self._require_active()
         await self._require_control(principal)
@@ -1853,6 +1863,8 @@ class Transaction(ReadTransaction):
         active = await self.active_execution()
         if active is not None:
             raise ExecutionActive(active.queue_execution_uid)
+        if (await self.worker()).held_closed:
+            raise WorkerHeldClosed()
         queued = await self._queued_uids()
         if not queued and not keep_open:
             raise QueueEmpty()
@@ -2550,6 +2562,148 @@ class Transaction(ReadTransaction):
         revision = await self._bump_revision()
         await self._attempt_event(attempt, EventType.OPERATION_RESUMED, revision, {})
         return await self.attempt(attempt_uid), revision
+
+    async def close_worker(self, *, principal: str, client_id: str) -> WorkerRecord:
+        """Hold the worker environment closed: the gateway closes it once idle and does not reopen it.
+
+        Needs control. Holding it closed again changes nothing.
+
+        Parameters
+        ----------
+        principal : str
+            Principal asking.
+        client_id : str
+            Client application the principal acts through.
+
+        Returns
+        -------
+        WorkerRecord
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        DispatchBlocked
+            An execution is blocked until recovery is acknowledged.
+        ExecutionActive
+            An execution is running or stopping.
+        """
+        self._require_active()
+        await self._require_control(principal)
+        blocked = await self.blocked_execution()
+        if blocked is not None:
+            raise DispatchBlocked(blocked.queue_execution_uid)
+        active = await self.active_execution()
+        if active is not None:
+            raise ExecutionActive(active.queue_execution_uid)
+        worker = await self.worker()
+        if worker.held_closed:
+            return worker
+        await self._conn.execute("UPDATE worker SET held_closed=1 WHERE singleton=1")
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.WORKER_CLOSE_REQUESTED,
+            await self._revision(),
+            {},
+            client_id=client_id,
+        )
+        return await self.worker()
+
+    async def open_worker(self, *, principal: str, client_id: str) -> WorkerRecord:
+        """Let the gateway reopen the worker environment held closed.
+
+        Needs control. Changes nothing if it is not held closed.
+
+        Parameters
+        ----------
+        principal : str
+            Principal asking.
+        client_id : str
+            Client application the principal acts through.
+
+        Returns
+        -------
+        WorkerRecord
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        """
+        self._require_active()
+        await self._require_control(principal)
+        worker = await self.worker()
+        if not worker.held_closed:
+            return worker
+        await self._conn.execute("UPDATE worker SET held_closed=0 WHERE singleton=1")
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.WORKER_OPEN_REQUESTED,
+            await self._revision(),
+            {},
+            client_id=client_id,
+        )
+        return await self.worker()
+
+    async def request_worker_destroy(self, *, principal: str, client_id: str, note: str) -> WorkerRecord:
+        """Ask for the worker to be killed, as a last resort.
+
+        Needs no control: it only stops what runs. A running attempt then becomes ``unknown`` and blocks dispatch
+        until recovery is acknowledged. Asking again before the gateway reports the worker gone changes nothing.
+
+        Parameters
+        ----------
+        principal : str
+            Principal asking.
+        client_id : str
+            Client application the principal acts through.
+        note : str
+            Why; recorded in the event.
+
+        Returns
+        -------
+        WorkerRecord
+            The worker, with ``destroy_requested_at`` set.
+
+        Raises
+        ------
+        ValueError
+            ``note`` is blank.
+        """
+        self._require_active()
+        if not note.strip():
+            raise ValueError("destroy note must not be blank")
+        worker = await self.worker()
+        if worker.destroy_requested_at is not None:
+            return worker
+        await self._conn.execute("UPDATE worker SET destroy_requested_at=? WHERE singleton=1", (self._now,))
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.WORKER_DESTROY_REQUESTED,
+            await self._revision(),
+            {"note": note},
+            client_id=client_id,
+        )
+        return await self.worker()
+
+    async def finish_worker_destroy(self, *, destroy_requested_at: int) -> None:
+        """Record that RE Manager reported the worker environment gone after the destroy asked for.
+
+        Parameters
+        ----------
+        destroy_requested_at : int
+            When the destroy carried out was asked for; nothing changes unless it is still the pending one.
+        """
+        self._require_active()
+        if (await self.worker()).destroy_requested_at != destroy_requested_at:
+            return
+        await self._conn.execute("UPDATE worker SET destroy_requested_at=NULL WHERE singleton=1")
+        await self._append_event(
+            ActorKind.SYSTEM, "worker-gateway", EventType.WORKER_DESTROYED, await self._revision(), {}
+        )
 
     async def acknowledge_recovery(
         self,

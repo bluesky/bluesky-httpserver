@@ -21,12 +21,13 @@ from .store import (
     ReadTransaction,
     Store,
     Transaction,
+    WorkerRecord,
 )
 
 logger = logging.getLogger(__name__)
 
 WorkerReachability = Literal["reachable", "unreachable", "not_controller_fronted"]
-EnvironmentPresence = Literal["present", "absent", "unknown"]
+EnvironmentPresence = Literal["present", "absent", "closed", "destroying", "unknown"]
 CatalogState = Literal["compatible", "incompatible", "unavailable"]
 DispatchState = Literal["open", "blocked", "paused"]
 
@@ -69,7 +70,8 @@ class Readiness:
         but still accepts queue control from others.
     environment : str
         ``present`` or ``absent``: whether the worker environment is open; ``unknown`` while RE Manager is
-        unreachable.
+        unreachable; ``destroying`` while a destroy of the worker is pending; ``closed`` while operators hold it
+        closed.
     catalog : str
         ``compatible``; ``incompatible`` if a queued or live operation was validated against a descriptor the
         worker no longer offers; ``unavailable`` before the catalog is first loaded.
@@ -127,10 +129,10 @@ class WorkerGateway:
     """Runs the controller's queue on the RE Worker through RE Manager, and fails closed when an outcome
     cannot be proven.
 
-    Each `step` observes the manager, records the outcomes its history proves, then either watches the live
-    attempt, opens the worker environment or dispatches the next operation. An attempt whose outcome cannot
-    be proven becomes ``unknown`` and blocks dispatch until an operator acknowledges recovery; no attempt is
-    ever sent twice.
+    Each `step` observes the manager, records the outcomes its history proves, carries out a destroy of the
+    worker asked for, then either watches the live attempt, closes or opens the worker environment as operators
+    asked, or dispatches the next operation. An attempt whose outcome cannot be proven becomes ``unknown`` and
+    blocks dispatch until an operator acknowledges recovery; no attempt is ever sent twice.
 
     Parameters
     ----------
@@ -146,7 +148,7 @@ class WorkerGateway:
     poll_seconds : float, optional
         Longest wait between steps in `run`.
     environment_retry_seconds : float, optional
-        Shortest interval between requests to open the worker environment.
+        Shortest interval between requests to open, to close or to destroy the worker environment.
     monotonic : callable, optional
         Monotonic clock, in seconds.
 
@@ -195,6 +197,12 @@ class WorkerGateway:
         # Whether RE Manager was paused on the live attempt at the last step.
         self._paused = False
         self._environment_opened_at: float | None = None
+        self._environment_closed_at: float | None = None
+        # The destroy last sent: when it was asked for, and when it was sent.
+        self._destroy_sent: tuple[int, float] | None = None
+        # What operators asked of the worker environment, as of the last step.
+        self._held_closed = False
+        self._destroying = False
         # The live attempt's runs as RE Manager last reported them, and the run list uid they were read at.
         self._runs: tuple[str, tuple[str, ...]] | None = None
         self._run_list_uid: str | None = None
@@ -259,7 +267,12 @@ class WorkerGateway:
             worker, environment = "unreachable", "unknown"
         else:
             worker = "reachable" if status.controller_fronted else "not_controller_fronted"
-            environment = "present" if status.worker_environment_exists else "absent"
+            if self._destroying:
+                environment = "destroying"
+            elif self._held_closed:
+                environment = "closed"
+            else:
+                environment = "present" if status.worker_environment_exists else "absent"
         catalog: CatalogState
         if self._catalog is None:
             catalog = "unavailable"
@@ -302,16 +315,18 @@ class WorkerGateway:
 
         async def read(
             tx: ReadTransaction,
-        ) -> tuple[AttemptRecord | None, list[AttemptRecord], bool, list[tuple[str, str, str]]]:
+        ) -> tuple[AttemptRecord | None, list[AttemptRecord], bool, list[tuple[str, str, str]], WorkerRecord]:
             blocked = await tx.blocked_execution()
             return (
                 await tx.live_attempt(),
                 await tx.unknown_attempts(),
                 blocked is not None,
                 await tx.active_descriptors(),
+                await tx.worker(),
             )
 
-        live, unknown, self._blocked, descriptors = await self._store.read(read)
+        live, unknown, self._blocked, descriptors, worker = await self._store.read(read)
+        self._held_closed, self._destroying = worker.held_closed, worker.destroy_requested_at is not None
         self._paused = False
         self._deadlines = {
             uid: deadline
@@ -349,10 +364,14 @@ class WorkerGateway:
                 self._incompatible = incompatible
             for attempt in unknown:
                 await self._resolve_late(attempt)
+            if worker.destroy_requested_at is not None:
+                await self._destroy(worker.destroy_requested_at, status, now)
             if live is not None:
                 await self._observe(live, status, now)
-            elif self._blocked:
-                pass  # never reopen the environment or dispatch while an outcome is unproven
+            elif self._blocked or worker.destroy_requested_at is not None:
+                pass  # never reopen the environment or dispatch while an outcome is unproven or a destroy pends
+            elif worker.held_closed:
+                await self._close_environment(status, now)
             elif not status.worker_environment_exists:
                 await self._open_environment(status, now)
             else:
@@ -545,6 +564,40 @@ class WorkerGateway:
             await self._relay.environment_open()
         except RelayRejected as error:
             logger.warning("RE Manager refused to open the worker environment: %s", error.message)
+
+    async def _close_environment(self, status: ManagerStatus, now: float) -> None:
+        if not status.worker_environment_exists or status.manager_state != "idle":
+            return
+        if self._environment_closed_at is not None and now - self._environment_closed_at < self._environment_retry:
+            return
+        # Operators closed it: once they let it reopen, it reopens at once, however recently it was opened.
+        self._environment_closed_at, self._environment_opened_at = now, None
+        logger.info("closing the worker environment, which operators hold closed")
+        try:
+            await self._relay.environment_close()
+        except RelayRejected as error:
+            logger.warning("RE Manager refused to close the worker environment: %s", error.message)
+
+    async def _destroy(self, requested_at: int, status: ManagerStatus, now: float) -> None:
+        """Kill the worker for the destroy asked for at ``requested_at``; record it carried out once RE Manager
+        reports the environment gone and itself idle."""
+        if not status.worker_environment_exists and status.manager_state == "idle":
+            await self._store.write(lambda tx: tx.finish_worker_destroy(destroy_requested_at=requested_at))
+            # Operators destroyed it: it reopens at once once allowed, however recently it was opened.
+            self._destroy_sent, self._environment_opened_at = None, None
+            logger.warning("the worker environment is destroyed")
+            return
+        if status.manager_state == "destroying_environment":
+            return
+        sent = self._destroy_sent
+        if sent is not None and sent[0] == requested_at and now - sent[1] < self._environment_retry:
+            return
+        self._destroy_sent = (requested_at, now)
+        logger.warning("destroying the worker environment")
+        try:
+            await self._relay.environment_destroy()
+        except RelayRejected as error:
+            logger.warning("RE Manager refused to destroy the worker environment: %s", error.message)
 
     async def _dispatch(self, status: ManagerStatus, now: float) -> None:
         catalog = self._catalog

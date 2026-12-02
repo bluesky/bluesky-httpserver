@@ -33,6 +33,7 @@ from .models import (
     QueueExecution,
     Readiness,
     Suspension,
+    Worker,
 )
 
 logger = logging.getLogger(__name__)
@@ -1446,6 +1447,80 @@ class AsyncQueueServerClient:
             idempotency_key=idempotency_key,
         )
         return Attempt.model_validate_json(response.content)
+
+    async def worker(self) -> Worker:
+        """Return what operators asked of the worker environment; `readiness` reports what RE Manager does.
+
+        Returns
+        -------
+        Worker
+        """
+        response = await self._request("GET", f"{_API}/worker")
+        return Worker.model_validate_json(response.content)
+
+    async def close_worker(self, *, idempotency_key: str | None = None) -> Worker:
+        """Hold the worker environment closed for maintenance; the controller closes it once idle and does not
+        reopen it. Needs the Operate role and control.
+
+        Parameters
+        ----------
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Worker
+
+        Raises
+        ------
+        ApiError
+            Code ``execution_active`` or ``dispatch_blocked`` while a queue execution is active or blocked.
+        """
+        response = await self._mutate(
+            "POST", f"{_API}/worker/close", revision=None, idempotency_key=idempotency_key
+        )
+        return Worker.model_validate_json(response.content)
+
+    async def open_worker(self, *, idempotency_key: str | None = None) -> Worker:
+        """Let the controller reopen the worker environment. Needs the Operate role and control.
+
+        Parameters
+        ----------
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Worker
+        """
+        response = await self._mutate(
+            "POST", f"{_API}/worker/open", revision=None, idempotency_key=idempotency_key
+        )
+        return Worker.model_validate_json(response.content)
+
+    async def destroy_worker(self, note: str, *, idempotency_key: str | None = None) -> Worker:
+        """Kill the worker as a last resort, e.g. when a plan hangs and no stop lands. Needs the Operate role;
+        control is not needed.
+
+        A running operation becomes ``unknown`` and dispatch blocks until recovery is acknowledged; the
+        ``worker.destroyed`` event reports the worker gone.
+
+        Parameters
+        ----------
+        note : str
+            Why; recorded in the ``worker.destroy_requested`` event.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Worker
+            With ``destroy_requested_at`` set.
+        """
+        response = await self._mutate(
+            "POST", f"{_API}/worker/destroy", json={"note": note}, revision=None, idempotency_key=idempotency_key
+        )
+        return Worker.model_validate_json(response.content)
 
     async def acknowledge_recovery(
         self, note: str, *, revision: int | None = None, idempotency_key: str | None = None

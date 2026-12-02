@@ -564,6 +564,59 @@ async def test_absent_environment_is_opened_at_most_every_retry_interval(relay, 
 
 
 @pytest.mark.asyncio
+async def test_a_worker_held_closed_is_closed_once_and_reopened_when_let(store, relay, gateway):
+    # The gateway opened the environment moments ago.
+    set_state(relay, worker_environment_exists=False)
+    await gateway.step()
+    await store.write(lambda tx: tx.close_worker(principal="alice", client_id=CLIENT))
+    await gateway.step()
+    await gateway.step()
+    assert relay.calls.count("environment_close") == 1
+    assert not relay.state.worker_environment_exists
+    assert gateway.readiness().environment == "closed"
+    assert relay.calls.count("environment_open") == 1
+
+    await store.write(lambda tx: tx.open_worker(principal="alice", client_id=CLIENT))
+    await gateway.step()
+    assert relay.calls.count("environment_open") == 2
+    await gateway.step()
+    assert gateway.readiness().ready
+
+
+@pytest.mark.asyncio
+async def test_destroying_the_worker_makes_the_running_attempt_unknown(store, relay, gateway):
+    # The gateway opened the environment moments ago.
+    set_state(relay, worker_environment_exists=False)
+    await gateway.step()
+    _, x = await queue_and_start(store)
+    await gateway.step()
+    await store.write(lambda tx: tx.request_worker_destroy(principal="bob", client_id=CLIENT, note="hung"))
+    await gateway.step()
+    assert relay.calls.count("environment_destroy") == 1
+    assert gateway.readiness().environment == "destroying"
+    assert EventType.WORKER_DESTROYED not in await event_types(store)
+
+    await gateway.step()
+    attempt = await only_attempt(store)
+    assert attempt.state is AttemptState.UNKNOWN
+    assert attempt.diagnostic is not None and attempt.diagnostic.endswith("RE Worker environment was destroyed")
+    assert await execution_state(store, x) is QueueExecutionState.BLOCKED
+    assert EventType.WORKER_DESTROYED in await event_types(store)
+    assert (await store.read(lambda tx: tx.worker())).destroy_requested_at is None
+
+    await gateway.step()
+    readiness = gateway.readiness()
+    assert (readiness.environment, readiness.dispatch) == ("absent", "blocked")
+    assert relay.calls.count("environment_destroy") == 1
+    assert relay.calls.count("environment_open") == 1
+
+    # Once recovery is acknowledged, the environment reopens at once, although it was opened moments ago.
+    await acknowledge(store, gateway)
+    await gateway.step()
+    assert relay.calls.count("environment_open") == 2
+
+
+@pytest.mark.asyncio
 async def test_catalog_is_unavailable_before_the_first_step(gateway):
     with pytest.raises(CatalogUnavailable):
         gateway.catalog()

@@ -17,6 +17,7 @@ from .models import (
     QueueExecution,
     Readiness,
     Suspension,
+    Worker,
 )
 from .sync_client import QueueServerClient
 
@@ -43,4 +44,5 @@ __all__ = [
     "Suspension",
     "Token",
     "UnknownOperation",
+    "Worker",
 ]

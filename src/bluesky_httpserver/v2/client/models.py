@@ -327,9 +327,19 @@ class Readiness(_View):
     worker: str
     """Whether RE Manager answers and is fronted by the controller; ready when `reachable`."""
     environment: str
-    """Whether the worker environment is open; ready when `present`."""
+    """Whether the worker environment is open; `closed` while operators hold it closed, `destroying` while a
+    destroy of the worker is pending; ready when `present`."""
     catalog: str
     """Whether queued operations match the worker's catalog; ready when `compatible`."""
     dispatch: str
     """`blocked` after an attempt's outcome could not be proven, until recovery is acknowledged; `paused` while
     the running operation is paused, until it is resumed or ended; ready when `open`."""
+
+
+class Worker(_View):
+    """What operators asked of the worker environment."""
+
+    held_closed: bool
+    """Whether the environment is held closed: the controller closes it once idle and does not reopen it."""
+    destroy_requested_at: datetime | None
+    """When a destroy of the worker was asked for; None once RE Manager reports it gone, or if none was."""

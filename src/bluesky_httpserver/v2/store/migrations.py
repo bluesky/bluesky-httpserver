@@ -46,6 +46,16 @@ _MIGRATION_1 = Migration(
         INSERT INTO store_metadata(singleton, queue_revision) VALUES (1, 0)
         """,
         """
+        CREATE TABLE worker(
+            singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+            held_closed INTEGER NOT NULL CHECK(held_closed IN (0, 1)),
+            destroy_requested_at INTEGER CHECK(destroy_requested_at IS NULL OR destroy_requested_at >= 0)
+        )
+        """,
+        """
+        INSERT INTO worker(singleton, held_closed) VALUES (1, 0)
+        """,
+        """
         CREATE TABLE proposals(
             proposal_uid TEXT PRIMARY KEY,
             version INTEGER NOT NULL CHECK(version >= 1),

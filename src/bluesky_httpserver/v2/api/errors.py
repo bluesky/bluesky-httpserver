@@ -50,6 +50,7 @@ from ..store import (
     StaleProposal,
     StaleRevision,
     SuspensionNotFound,
+    WorkerHeldClosed,
 )
 from .models import ErrorBody, ErrorEnvelope, utc
 
@@ -147,6 +148,11 @@ ERRORS: dict[str, ErrorCode] = {
         409,
         "An attempt's outcome could not be proven, so nothing runs until recovery is acknowledged with"
         " `POST /api/v2/recovery/acknowledge`.",
+    ),
+    "worker_closed": ErrorCode(
+        409,
+        "The worker environment is held closed; reopen it with `POST /api/v2/worker/open` before starting a queue"
+        " execution.",
     ),
     "attempt_not_live": ErrorCode(409, "The attempt has already ended."),
     "attempt_not_paused": ErrorCode(
@@ -259,6 +265,7 @@ _CODES: dict[type[Exception], str] = {
     AttemptEnding: "attempt_ending",
     NotBlocked: "not_blocked",
     NoFenceEvidence: "no_fence_evidence",
+    WorkerHeldClosed: "worker_closed",
 }
 
 _WWW_AUTHENTICATE = {

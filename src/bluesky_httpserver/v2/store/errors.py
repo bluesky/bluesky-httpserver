@@ -179,6 +179,11 @@ class NotBlocked(StoreError):
         super().__init__("no queue execution is blocked")
 
 
+class WorkerHeldClosed(StoreError):
+    def __init__(self) -> None:
+        super().__init__("the worker environment is held closed")
+
+
 class ProposalNotFound(StoreError):
     def __init__(self, proposal_uid: str):
         self.proposal_uid = proposal_uid

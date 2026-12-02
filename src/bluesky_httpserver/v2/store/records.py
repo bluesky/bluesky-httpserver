@@ -56,7 +56,8 @@ class ActorKind(StrEnum):
     SCHEDULER
         The controller's scheduler, acting for a queue execution.
     SYSTEM
-        TODO: not written yet. The controller acting on its own behalf.
+        The controller acting on its own behalf, e.g. the worker gateway reporting the worker environment
+        destroyed.
     """
 
     PRINCIPAL = "principal"
@@ -134,6 +135,14 @@ class EventType(StrEnum):
         An administrator lifted the suspension of an identity or a client application.
     WORKER_FENCED
         A principal acknowledged recovery while RE Manager reported the worker idle; the block was cleared.
+    WORKER_CLOSE_REQUESTED
+        A principal asked for the worker environment to be held closed.
+    WORKER_OPEN_REQUESTED
+        A principal let the controller reopen the worker environment.
+    WORKER_DESTROY_REQUESTED
+        A principal asked for the worker to be killed, with a note saying why.
+    WORKER_DESTROYED
+        RE Manager reported the worker environment gone after a destroy was asked for.
     """
 
     OPERATION_SUBMITTED = "operation.submitted"
@@ -168,6 +177,10 @@ class EventType(StrEnum):
     ACCESS_SUSPENDED = "access.suspended"
     ACCESS_RESTORED = "access.restored"
     WORKER_FENCED = "worker.fenced"
+    WORKER_CLOSE_REQUESTED = "worker.close_requested"
+    WORKER_OPEN_REQUESTED = "worker.open_requested"
+    WORKER_DESTROY_REQUESTED = "worker.destroy_requested"
+    WORKER_DESTROYED = "worker.destroyed"
 
 
 class QueueExecutionState(StrEnum):
@@ -488,6 +501,23 @@ class SuspensionRecord:
     suspended_by: str
     suspended_via: str
     suspended_at: int
+
+
+@dataclass(frozen=True)
+class WorkerRecord:
+    """What operators asked of the worker environment.
+
+    Attributes
+    ----------
+    held_closed : bool
+        Whether the environment is to be closed once idle and not reopened.
+    destroy_requested_at : int or None
+        When a principal asked for the worker to be killed; None once RE Manager reports it gone, or if nobody
+        asked.
+    """
+
+    held_closed: bool
+    destroy_requested_at: int | None
 
 
 @dataclass(frozen=True)

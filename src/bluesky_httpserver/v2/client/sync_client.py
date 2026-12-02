@@ -25,6 +25,7 @@ from .models import (
     QueueExecution,
     Readiness,
     Suspension,
+    Worker,
 )
 
 T = TypeVar("T")
@@ -450,6 +451,22 @@ class QueueServerClient:
     def halt(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
         """Blocking `AsyncQueueServerClient.halt`."""
         return self._run(self._client.halt(attempt_uid, idempotency_key=idempotency_key))
+
+    def worker(self) -> Worker:
+        """Blocking `AsyncQueueServerClient.worker`."""
+        return self._run(self._client.worker())
+
+    def close_worker(self, *, idempotency_key: str | None = None) -> Worker:
+        """Blocking `AsyncQueueServerClient.close_worker`."""
+        return self._run(self._client.close_worker(idempotency_key=idempotency_key))
+
+    def open_worker(self, *, idempotency_key: str | None = None) -> Worker:
+        """Blocking `AsyncQueueServerClient.open_worker`."""
+        return self._run(self._client.open_worker(idempotency_key=idempotency_key))
+
+    def destroy_worker(self, note: str, *, idempotency_key: str | None = None) -> Worker:
+        """Blocking `AsyncQueueServerClient.destroy_worker`."""
+        return self._run(self._client.destroy_worker(note, idempotency_key=idempotency_key))
 
     def acknowledge_recovery(
         self, note: str, *, revision: int | None = None, idempotency_key: str | None = None

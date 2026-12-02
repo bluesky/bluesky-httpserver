@@ -34,6 +34,7 @@ from .errors import (
     StoreLocked,
     StoreNotFound,
     SuspensionNotFound,
+    WorkerHeldClosed,
 )
 from .records import (
     ActorKind,
@@ -58,6 +59,7 @@ from .records import (
     StoredResponse,
     SuspensionKind,
     SuspensionRecord,
+    WorkerRecord,
 )
 from .store import ReadTransaction, Store, Transaction
 
@@ -120,4 +122,6 @@ __all__ = [
     "SuspensionNotFound",
     "SuspensionRecord",
     "Transaction",
+    "WorkerHeldClosed",
+    "WorkerRecord",
 ]

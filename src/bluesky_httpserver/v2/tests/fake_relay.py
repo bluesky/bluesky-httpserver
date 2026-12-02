@@ -123,6 +123,21 @@ class FakeRelay:
             raise RelayRejected("environment_open", "RE Worker environment already exists")
         self.state = dataclasses.replace(self.state, worker_environment_exists=True)
 
+    async def environment_close(self) -> None:
+        self._call("environment_close")
+        if self.state.manager_state != "idle" or not self.state.worker_environment_exists:
+            raise RelayRejected("environment_close", "RE Manager is not idle with an open environment")
+        self.state = dataclasses.replace(self.state, worker_environment_exists=False)
+
+    async def environment_destroy(self) -> None:
+        """Kill the worker at once: a running item ends ``failed`` as RE Manager records it."""
+        self._call("environment_destroy")
+        if not self.state.worker_environment_exists:
+            raise RelayRejected("environment_destroy", "RE environment does not exist")
+        if self.state.running_item_uid is not None:
+            self.finish_running("failed", "RE Worker environment was destroyed")
+        self.state = dataclasses.replace(self.state, manager_state="idle", worker_environment_exists=False)
+
     async def re_pause(self, option: Literal["deferred", "immediate"]) -> None:
         self._call("re_pause", f"re_pause {option}")
         if self.state.manager_state != "executing_queue":
