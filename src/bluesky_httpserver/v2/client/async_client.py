@@ -27,6 +27,7 @@ from .models import (
     Event,
     Operation,
     OperationCatalog,
+    Proposal,
     Queue,
     QueueExecution,
     Readiness,
@@ -163,7 +164,9 @@ class AsyncQueueServerClient:
             token = await token
         return {"Authorization": f"Bearer {token}"}
 
-    async def _request(self, method: str, path: str, *, params: Mapping[str, int] | None = None) -> httpx.Response:
+    async def _request(
+        self, method: str, path: str, *, params: Mapping[str, int | str] | None = None
+    ) -> httpx.Response:
         response = await self._http.request(method, path, params=params, headers=await self._auth())
         if response.is_error:
             raise error_from_response(response)
@@ -350,6 +353,40 @@ class AsyncQueueServerClient:
         control = response.json()["control"]
         return None if control is None else Control.model_validate(control)
 
+    async def proposals(
+        self, state: Literal["pending", "withdrawn", "rejected", "approved"] = "pending", limit: int = 100
+    ) -> list[Proposal]:
+        """Return the proposals in ``state``, newest first.
+
+        Parameters
+        ----------
+        state : {"pending", "withdrawn", "rejected", "approved"}, optional
+            Which proposals to return.
+        limit : int, optional
+            Most proposals to return, at most 1000.
+
+        Returns
+        -------
+        list of Proposal
+        """
+        response = await self._request("GET", f"{_API}/proposals", params={"state": state, "limit": limit})
+        return [Proposal.model_validate(proposal) for proposal in response.json()["proposals"]]
+
+    async def proposal(self, proposal_uid: str) -> Proposal:
+        """Return one proposal in any state.
+
+        Parameters
+        ----------
+        proposal_uid : str
+            The proposal.
+
+        Returns
+        -------
+        Proposal
+        """
+        response = await self._request("GET", f"{_API}/proposals/{quote(proposal_uid, safe='')}")
+        return Proposal.model_validate_json(response.content)
+
     async def events(self, after: int = 0, limit: int = 100) -> list[Event]:
         """Return events after ``after``, oldest first.
 
@@ -369,11 +406,11 @@ class AsyncQueueServerClient:
         return [Event.model_validate(event) for event in response.json()["events"]]
 
     async def claim_control(self, *, idempotency_key: str | None = None) -> Control:
-        """Take control when nobody holds it. Needs the Edit role.
+        """Take control when nobody holds it. Needs the Operate role.
 
-        Only the holder may edit the queue, start queue executions or acknowledge recovery; stopping needs only
-        the Run role. Control does not expire, and every client acting as the caller shares it. If the caller
-        already holds control, it is returned unchanged. See also `hold_control`.
+        Only the holder may approve or reject proposals, edit the queue, start queue executions or acknowledge
+        recovery; stopping needs only the Operate role. Control does not expire, and every client acting as the
+        caller shares it. If the caller already holds control, it is returned unchanged. See also `hold_control`.
 
         Parameters
         ----------
@@ -399,7 +436,7 @@ class AsyncQueueServerClient:
         return Control.model_validate_json(response.content), response.status_code == 201
 
     async def release_control(self, *, control_uid: str | None = None, idempotency_key: str | None = None) -> None:
-        """Give up the caller's control. Needs the Edit role and control.
+        """Give up the caller's control. Needs the Operate role and control.
 
         Control is the caller's, so this ends it for every client acting as the caller. What is queued or running
         stays as it is.
@@ -427,7 +464,7 @@ class AsyncQueueServerClient:
         )
 
     async def take_control(self, note: str, *, idempotency_key: str | None = None) -> Control:
-        """Take control from whoever holds it. Needs the Run role.
+        """Take control from whoever holds it. Needs the Operate role.
 
         Parameters
         ----------
@@ -445,6 +482,228 @@ class AsyncQueueServerClient:
         )
         return Control.model_validate_json(response.content)
 
+    async def propose(
+        self,
+        note: str,
+        operations: Sequence[tuple[str, str, Mapping[str, Any]]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> Proposal:
+        """Propose operations for the queue, with a note saying why. Needs the Propose role.
+
+        Each operation is checked against the catalog before anything is sent. The proposal stays ``pending``
+        until an operator approves or rejects it, or it is withdrawn; it never runs by itself.
+
+        Parameters
+        ----------
+        note : str
+            Why the work is proposed; shown to the operator who decides.
+        operations : sequence of tuple
+            ``(operation_id, operation_version, parameters)`` of each operation, in the order they should run.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Proposal
+            The new proposal, ``pending`` at version 1.
+
+        Raises
+        ------
+        UnknownOperation
+            An operation is not in the catalog.
+        InvalidParameters
+            An operation's parameters do not match it; nothing was sent.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/proposals",
+            json=await self._proposal_body(note, operations),
+            revision=None,
+            idempotency_key=idempotency_key,
+        )
+        return Proposal.model_validate_json(response.content)
+
+    async def revise_proposal(
+        self,
+        proposal_uid: str,
+        version: int,
+        note: str,
+        operations: Sequence[tuple[str, str, Mapping[str, Any]]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> Proposal:
+        """Replace the note and operations of the caller's pending proposal, as its next version. Needs the
+        Propose role.
+
+        Parameters
+        ----------
+        proposal_uid : str
+            The pending proposal.
+        version : int
+            The version revised.
+        note, operations
+            The new version, as for `propose`.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Proposal
+            The proposal at its new version.
+
+        Raises
+        ------
+        UnknownOperation, InvalidParameters
+            As for `propose`.
+        ApiError
+            Code ``not_proposer`` if the caller did not make it, ``proposal_not_pending`` if it is no longer
+            pending, or ``stale_proposal`` if it is no longer at ``version``.
+        """
+        body = {"version": version, **await self._proposal_body(note, operations)}
+        response = await self._mutate(
+            "PUT",
+            f"{_API}/proposals/{quote(proposal_uid, safe='')}",
+            json=body,
+            revision=None,
+            idempotency_key=idempotency_key,
+        )
+        return Proposal.model_validate_json(response.content)
+
+    async def withdraw_proposal(
+        self, proposal_uid: str, version: int, *, idempotency_key: str | None = None
+    ) -> Proposal:
+        """Withdraw the caller's pending proposal; it will not run. Needs the Propose role.
+
+        Parameters
+        ----------
+        proposal_uid : str
+            The pending proposal.
+        version : int
+            The version withdrawn.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Proposal
+            The proposal, now ``withdrawn``.
+
+        Raises
+        ------
+        ApiError
+            As for `revise_proposal`.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/proposals/{quote(proposal_uid, safe='')}/withdraw",
+            json={"version": version},
+            revision=None,
+            idempotency_key=idempotency_key,
+        )
+        return Proposal.model_validate_json(response.content)
+
+    async def reject_proposal(
+        self, proposal_uid: str, version: int, note: str, *, idempotency_key: str | None = None
+    ) -> Proposal:
+        """Refuse a pending proposal, with a note saying why. Needs the Operate role and control.
+
+        Parameters
+        ----------
+        proposal_uid : str
+            The pending proposal.
+        version : int
+            The version reviewed.
+        note : str
+            Why it is refused; recorded in the proposal and the ``proposal.rejected`` event.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Proposal
+            The proposal, now ``rejected``.
+
+        Raises
+        ------
+        ApiError
+            Code ``proposal_not_pending`` if it is no longer pending, or ``stale_proposal`` if it is no longer at
+            ``version``.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/proposals/{quote(proposal_uid, safe='')}/reject",
+            json={"version": version, "note": note},
+            revision=None,
+            idempotency_key=idempotency_key,
+        )
+        return Proposal.model_validate_json(response.content)
+
+    async def approve_proposal(
+        self,
+        proposal_uid: str,
+        version: int,
+        *,
+        revision: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> Proposal:
+        """Append a pending proposal's operations to the end of the queue, in order. Needs the Operate role and
+        control.
+
+        A queue edit: it sends the queue revision as ``If-Match`` and advances `revision` as `submit` does. The
+        server validates the operations again against its current catalog.
+
+        Parameters
+        ----------
+        proposal_uid : str
+            The pending proposal.
+        version : int
+            The version reviewed.
+        revision : int, optional
+            Queue revision the approval is based on; defaults to `revision`.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        Proposal
+            The proposal, now ``approved``; its ``operation_uids`` name the queued operations.
+
+        Raises
+        ------
+        StaleRevision
+            The queue changed after ``revision``; nothing was written.
+        ApiError
+            Code ``proposal_not_pending`` if it is no longer pending, ``stale_proposal`` if it is no longer at
+            ``version``, or ``invalid_parameters`` or ``unknown_operation`` if the catalog no longer accepts its
+            operations.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/proposals/{quote(proposal_uid, safe='')}/approve",
+            json={"version": version},
+            revision=self._if_match(revision),
+            idempotency_key=idempotency_key,
+        )
+        return Proposal.model_validate_json(response.content)
+
+    async def _proposal_body(
+        self, note: str, operations: Sequence[tuple[str, str, Mapping[str, Any]]]
+    ) -> dict[str, Any]:
+        for operation_id, operation_version, parameters in operations:
+            await self._checked(operation_id, operation_version, parameters)
+        return {
+            "note": note,
+            "operations": [
+                {
+                    "operation_id": operation_id,
+                    "operation_version": operation_version,
+                    "parameters": dict(parameters),
+                }
+                for operation_id, operation_version, parameters in operations
+            ],
+        }
+
     async def submit(
         self,
         operation_id: str,
@@ -454,7 +713,7 @@ class AsyncQueueServerClient:
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> Operation:
-        """Append an operation to the end of the queue. Needs the Edit role and control.
+        """Append an operation to the end of the queue. Needs the Operate role and control.
 
         ``parameters`` are checked against the catalog before anything is sent. An operation submitted while a
         queue execution is running runs in it.
@@ -509,7 +768,7 @@ class AsyncQueueServerClient:
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> Operation:
-        """Replace a queued operation by a new one at the same position. Needs the Edit role and control.
+        """Replace a queued operation by a new one at the same position. Needs the Operate role and control.
 
         The old operation becomes ``replaced``, and its ``replaced_by`` names the new one.
 
@@ -560,7 +819,8 @@ class AsyncQueueServerClient:
     async def cancel(
         self, operation_uid: str, *, revision: int | None = None, idempotency_key: str | None = None
     ) -> Operation:
-        """Remove a queued operation from the queue; it becomes ``cancelled``. Needs the Edit role and control.
+        """Remove a queued operation from the queue; it becomes ``cancelled``. Needs the Operate role and
+        control.
 
         Parameters
         ----------
@@ -594,7 +854,7 @@ class AsyncQueueServerClient:
     async def reorder(
         self, operation_uids: Sequence[str], *, revision: int | None = None, idempotency_key: str | None = None
     ) -> Queue:
-        """Put the queued operations in a new order. Needs the Edit role and control.
+        """Put the queued operations in a new order. Needs the Operate role and control.
 
         Parameters
         ----------
@@ -633,7 +893,7 @@ class AsyncQueueServerClient:
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> QueueExecution:
-        """Start running the queue, one operation at a time in queue order. Needs the Run role and control.
+        """Start running the queue, one operation at a time in queue order. Needs the Operate role and control.
 
         The execution also runs operations submitted after it started, and does not need control once started.
         It ends when no queued operation is left, when it is stopped, or when an operation fails under
@@ -671,8 +931,8 @@ class AsyncQueueServerClient:
     async def stop_after_current(
         self, queue_execution_uid: str, *, revision: int | None = None, idempotency_key: str | None = None
     ) -> QueueExecution:
-        """Stop a running queue execution once its current operation finishes. Needs the Run role; control is
-        not needed.
+        """Stop a running queue execution once its current operation finishes. Needs the Operate role; control
+        is not needed.
 
         The execution becomes ``stopping``, or ``stopped`` at once if no operation is claimed or running.
         Operations not yet taken to run stay queued.
@@ -706,7 +966,7 @@ class AsyncQueueServerClient:
         return QueueExecution.model_validate_json(response.content)
 
     async def safe_stop(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
-        """Stop a live attempt safely. Needs the Run role; control is not needed.
+        """Stop a live attempt safely. Needs the Operate role; control is not needed.
 
         The controller pauses the plan at its next checkpoint and aborts it; a plan in the middle of a move or a
         wait continues until then, which `stop_now` does not wait for. If the operation finishes first, its own
@@ -739,7 +999,7 @@ class AsyncQueueServerClient:
         return Attempt.model_validate_json(response.content)
 
     async def stop_now(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
-        """Stop a live attempt at once. Needs the Run role; control is not needed.
+        """Stop a live attempt at once. Needs the Operate role; control is not needed.
 
         The controller pauses the plan immediately, interrupting a move or a wait in progress, and aborts it; this
         also escalates a `safe_stop` that has not taken effect yet. If the operation finishes first, or fails
@@ -774,8 +1034,8 @@ class AsyncQueueServerClient:
     async def acknowledge_recovery(
         self, note: str, *, revision: int | None = None, idempotency_key: str | None = None
     ) -> QueueExecution:
-        """Clear the dispatch block left by an attempt whose outcome could not be proven. Needs the Run role and
-        control.
+        """Clear the dispatch block left by an attempt whose outcome could not be proven. Needs the Operate role
+        and control.
 
         Succeeds only while RE Manager reports nothing running. The blocked execution becomes ``stopped`` and
         queued operations stay queued; start a new queue execution to continue.

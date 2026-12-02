@@ -163,7 +163,7 @@ def claims(**overrides: Any) -> dict[str, Any]:
         "exp": FromNow(3600),
         "sub": "alice-subject",
         "azp": CALLER_APP,
-        "scope": "openid QueueServer.Edit",
+        "scope": "openid QueueServer.Propose",
     }
     return resolved(base, overrides)
 
@@ -182,8 +182,8 @@ async def refusal(authenticator: OidcAuthenticator, token: str) -> str:
 async def test_accepts_valid_token(idp, idp_key):
     authenticator, fake, _ = idp
     expires_at = int(time.time()) + 3600
-    token = valid(idp_key, exp=expires_at, scope="openid QueueServer.Read QueueServer.Run other")
-    expected = Principal(id="alice-subject", client_id=CALLER_APP, role=Role.RUN, expires_at=expires_at)
+    token = valid(idp_key, exp=expires_at, scope="openid QueueServer.Read QueueServer.Operate other")
+    expected = Principal(id="alice-subject", client_id=CALLER_APP, role=Role.OPERATE, expires_at=expires_at)
     assert await authenticator.authenticate(token) == expected
     assert await authenticator.authenticate(token) == expected
     assert fake.fetches == 1
@@ -434,7 +434,7 @@ async def test_entra_preset(idp_key):
         "tid": TENANT,
         "ver": "2.0",
         "scp": "access_as_user",
-        "roles": ["QueueServer.Read", "QueueServer.Run", "Other.Role"],
+        "roles": ["QueueServer.Read", "QueueServer.Operate", "Other.Role"],
     }
 
     def token(**overrides: Any) -> str:
@@ -443,7 +443,7 @@ async def test_entra_preset(idp_key):
 
     fake = FakeIdentityProvider(settings.jwks_uri, [idp_key])
     async with make_authenticator(settings, fake, FakeMonotonic()) as authenticator:
-        expected = Principal(id=OID, client_id=AGENT_APP, role=Role.RUN, expires_at=expires_at)
+        expected = Principal(id=OID, client_id=AGENT_APP, role=Role.OPERATE, expires_at=expires_at)
         assert await authenticator.authenticate(token()) == expected
         assert await refusal(authenticator, token(oid=ABSENT)) == "missing or malformed principal claim"
         v1_issuer = f"https://sts.windows.net/{TENANT}/"

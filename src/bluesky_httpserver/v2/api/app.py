@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from ..._version import __version__
-from . import control, events, queue
+from . import control, events, proposals, queue
 from .dependencies import ReadPrincipal, ServicesDep
 from .errors import install_error_handlers
 from .middleware import RequestIdMiddleware
@@ -18,38 +18,51 @@ from .models import HealthView, ReadinessView
 
 # The OpenAPI document's description: how a client, human or agent, is meant to use the API.
 _GUIDE = """\
-Queue and run operations on a Bluesky instrument.
+Queue and run operations on a Bluesky instrument. People operate it; agents propose work for them to approve.
 
 ## Authentication
 
 Every route except `GET /health` and `GET /ready` needs `Authorization: Bearer <token>`, an access token from
-the facility identity provider. Its roles bound what the caller may do; each role includes those above it.
+the facility identity provider. Each role includes those above it.
 
 | Role | Claim value | Allows |
 |---|---|---|
 | Read | `QueueServer.Read` | every `GET` |
-| Edit | `QueueServer.Edit` | claiming control and editing the queue |
-| Run | `QueueServer.Run` | taking control from its holder, starting queue executions, stopping them and their \
-operations, and recovery |
-| Admin | `QueueServer.Admin` | everything Run allows |
+| Propose | `QueueServer.Propose` | making, revising and withdrawing its own proposals |
+| Operate | `QueueServer.Operate` | taking control; with control, approving and rejecting proposals, editing and \
+starting the queue, and acknowledging recovery; stopping at any time |
+| Admin | `QueueServer.Admin` | everything Operate allows |
 
-The token must also name the client application it was issued to, such as an agent acting on a user's
-behalf; a token that does not is refused. Every change is recorded as the principal's, together with that
-client: `submitted_via` on operations, `started_via` on queue executions and `client_id` on events.
+The token must also name the client application it was issued to; a token that does not is refused. Every
+change is recorded as the principal's, together with its client: `proposed_via` on proposals, `submitted_via` on
+operations, `started_via` on queue executions and `client_id` on events.
 
-## Queueing work
+## Proposing work
 
-1. `GET /api/v2/catalog` lists the operations that may be submitted, with the JSON Schema of each one's
-   `parameters`.
-2. `POST /api/v2/control/claim` takes control when nobody holds it: only the holder may edit the queue, start a
-   queue execution or acknowledge recovery. Control does not expire. It belongs to the principal, so all of its
-   sessions share it. `POST /api/v2/control/release` gives it up, and `POST /api/v2/control/take` takes it from
-   its holder with a note; neither changes what is running.
-3. `GET /api/v2/queue` returns the queue, and its revision as the `ETag` header, e.g. `"qrev-7"`.
-4. `POST /api/v2/operations` with `If-Match: "qrev-7"` and a new `Idempotency-Key`. The response's `ETag` is
-   the new revision, for the next edit.
-5. `POST /api/v2/queue-executions` (Run role) starts running the queue.
-6. `GET /api/v2/events`, or the server-sent event stream `GET /api/v2/events/stream`, reports progress.
+Nothing runs unless an operator approved it.
+
+1. `GET /api/v2/catalog` lists the operations, with the JSON Schema of each one's `parameters`.
+2. `POST /api/v2/proposals` proposes an ordered batch of operations with a note saying why. Each operation is
+   validated against the catalog; the proposal stays `pending` and never runs by itself.
+3. `PUT /api/v2/proposals/{proposal_uid}` revises a pending proposal and `POST .../withdraw` withdraws it; only
+   the identity that made it may, naming the `version` it is based on.
+4. The events `proposal.approved`, with the queued operations' uids, and `proposal.rejected`, with the operator's
+   note, report the decision.
+
+## Operating
+
+1. `POST /api/v2/control/claim` takes control when nobody holds it. One person holds control at a time and it
+   does not expire: `POST /api/v2/control/release` gives it up, and `POST /api/v2/control/take` takes it from its
+   holder with a note. A change of holder leaves approved and running work as it is.
+2. `GET /api/v2/proposals` lists pending proposals. `POST .../approve` appends a proposal's operations to the end
+   of the queue in order; it names the `version` reviewed and takes `If-Match`. `POST .../reject` refuses it
+   with a note.
+3. `GET /api/v2/queue` returns the queue, and its revision as the `ETag` header, e.g. `"qrev-7"`. With control,
+   `POST /api/v2/operations` adds an operation directly, and `PUT` and `DELETE /api/v2/operations/{uid}` and
+   `POST /api/v2/queue/reorder` edit the queue; each takes `If-Match` and returns the new revision as `ETag`.
+4. `POST /api/v2/queue-executions` runs the queue in order; operations added while it runs, by approval or
+   directly, run in their turn.
+5. `GET /api/v2/events`, or the server-sent event stream `GET /api/v2/events/stream`, reports progress.
 
 ## Retries and conflicts
 
@@ -57,14 +70,17 @@ client: `submitted_via` on operations, `started_via` on queue executions and `cl
   error or a 5xx response, resend the same request with the same key: if it was performed, the original
   response is returned and nothing is repeated. Reusing a key on the same route for a different request is
   refused with 409 `idempotency_conflict`.
-- **If-Match.** Every queue edit names the revision it is based on. If the queue has changed since, because
-  another client edited it or an operation was taken to run, the edit is refused with 412 `stale_revision`
-  and nothing is written; the response's `ETag` is the current revision. Re-read the queue, decide again, and
-  send the new edit with a new key.
+- **If-Match.** Every queue edit, including approving a proposal, names the revision it is based on. If the
+  queue has changed since, because another client edited it or an operation was taken to run, the edit is
+  refused with 412 `stale_revision` and nothing is written; the response's `ETag` is the current revision.
+  Re-read the queue, decide again, and send the new edit with a new key.
+- **Proposal versions.** Revising, withdrawing, approving and rejecting a proposal name the `version` they are
+  based on. If it has changed since, the request is refused with 409 `stale_proposal` and nothing is written;
+  re-read the proposal and decide again.
 
 ## Stopping and recovery
 
-Stopping needs the Run role but not control, so an operator can stop work that another principal
+Stopping needs the Operate role but not control, so an operator can stop work that another principal
 started. `GET /api/v2/active-execution` names the running queue execution and its live attempt.
 
 - `POST /api/v2/attempts/{attempt_uid}/safe-stop` pauses the running operation at its next checkpoint and
@@ -77,8 +93,8 @@ started. `GET /api/v2/active-execution` names the running queue execution and it
   the queue execution; it takes `If-Match`.
 - If the controller cannot prove how an operation ended, for example because RE Manager stopped answering,
   the operation becomes `unknown` and nothing more runs: starting a queue execution is refused with 409
-  `dispatch_blocked`. Once RE Manager reports nothing running, `POST /api/v2/recovery/acknowledge` (Run role)
-  clears the block; queued operations stay queued.
+  `dispatch_blocked`. Once RE Manager reports nothing running, `POST /api/v2/recovery/acknowledge` (Operate
+  role, with control) clears the block; queued operations stay queued.
 - `GET /ready` says whether work can run now, and if not, why.
 
 ## Responses
@@ -92,6 +108,10 @@ started. `GET /api/v2/active-execution` names the running queue execution and it
 
 _TAGS = [
     {"name": "catalog", "description": "Operations that may be submitted."},
+    {
+        "name": "proposals",
+        "description": "Work proposed for the queue; it runs only once an operator approves it.",
+    },
     {"name": "queue", "description": "The queue and its operations; edits need control and `If-Match`."},
     {"name": "executions", "description": "Runs of the queue, and the attempts that execute its operations."},
     {
@@ -161,5 +181,6 @@ def create_app(lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]])
 
     app.include_router(queue.router, prefix="/api/v2")
     app.include_router(control.router, prefix="/api/v2")
+    app.include_router(proposals.router, prefix="/api/v2")
     app.include_router(events.router, prefix="/api/v2")
     return app

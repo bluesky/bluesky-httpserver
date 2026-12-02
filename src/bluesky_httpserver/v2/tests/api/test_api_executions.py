@@ -3,7 +3,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
-from ..conftest import CLIENT, claim_control, claimed
+from ..conftest import CLIENT, claimed
 from .conftest import headers, new_key, queue, submit
 
 EXECUTIONS = "/api/v2/queue-executions"
@@ -40,30 +40,43 @@ async def test_start_guards(client):
 
 
 @pytest.mark.asyncio
-async def test_start_requires_run_role(client, store):
-    await store.write(lambda tx: tx.release_control(principal="alice", client_id=CLIENT))
-    await claim_control(store, "bob")
-    assert (await submit(client, 0, token="bob")).status_code == 201
+async def test_start_requires_operate_role(client):
+    assert (await submit(client, 0)).status_code == 201
     response = await start(client, 1, token="bob")
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "insufficient_role"
-    assert response.json()["error"]["details"]["required_role"] == "QueueServer.Run"
+    assert response.json()["error"]["details"]["required_role"] == "QueueServer.Operate"
 
 
 @pytest.mark.asyncio
-async def test_an_agent_acting_for_the_holder_uses_her_control_and_is_recorded(client):
-    # The store fixture gave alice control through her own client; the agent's token names alice as the caller.
-    submitted = await submit(client, 0, token="agent-for-alice")
-    assert submitted.status_code == 201
-    assert (submitted.json()["submitted_by"], submitted.json()["submitted_via"]) == ("alice", "agent")
-    started = await start(client, 1, token="agent-for-alice")
-    assert started.status_code == 201
-    assert (started.json()["started_by"], started.json()["started_via"]) == ("alice", "agent")
+async def test_an_agent_acting_for_an_operator_only_proposes(client):
+    # The agent's token names alice as the caller, but its client caps it at the Propose role.
+    refused = await submit(client, 0, token="agent-for-alice")
+    assert (refused.status_code, refused.json()["error"]["code"]) == (403, "insufficient_role")
+    proposed = await client.post(
+        "/api/v2/proposals",
+        json={
+            "note": "count once",
+            "operations": [{"operation_id": "demo.count", "operation_version": "1", "parameters": {"num": 1}}],
+        },
+        headers=headers("agent-for-alice", key=new_key()),
+    )
+    assert proposed.status_code == 201
+    assert (proposed.json()["proposed_by"], proposed.json()["proposed_via"]) == ("alice", "agent")
+    approved = await client.post(
+        f"/api/v2/proposals/{proposed.json()['proposal_uid']}/approve",
+        json={"version": 1},
+        headers=headers("alice", if_match=0, key=new_key()),
+    )
+    assert approved.status_code == 200
+    assert (await start(client, 1)).status_code == 201
     events = (await client.get("/api/v2/events", headers=headers("reader"))).json()["events"]
-    assert [(e["event_type"], e["actor_id"], e["client_id"]) for e in events[:3]] == [
+    assert [(e["event_type"], e["actor_id"], e["client_id"]) for e in events] == [
         ("control.claimed", "alice", CLIENT),
-        ("operation.submitted", "alice", "agent"),
-        ("queue_execution.started", "alice", "agent"),
+        ("proposal.submitted", "alice", "agent"),
+        ("proposal.approved", "alice", CLIENT),
+        ("operation.submitted", "alice", CLIENT),
+        ("queue_execution.started", "alice", CLIENT),
     ]
 
 
@@ -84,7 +97,7 @@ async def test_claim_between_read_and_write_then_stop(client, store):
     assert current.json()["state"] == "claimed"
     assert current.headers["ETag"] == '"qrev-4"'
 
-    # Carol has the Run role but not control, which alice holds: a stop needs only the role.
+    # Carol has the Operate role but not control, which alice holds: a stop needs only the role.
     stopping = await stop(client, queue_execution_uid, 4, token="carol")
     assert stopping.status_code == 200
     assert stopping.json()["state"] == "stopping"

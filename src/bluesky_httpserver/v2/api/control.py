@@ -6,7 +6,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..store import StoredResponse, Transaction
-from .dependencies import EditPrincipal, ReadPrincipal, RunPrincipal, ServicesDep
+from .dependencies import OperatePrincipal, ReadPrincipal, ServicesDep
 from .errors import error_responses
 from .models import ControlRelease, ControlState, ControlTakeover, ControlView
 from .preconditions import IDEMPOTENCY_ERRORS, mutation_headers, require_idempotency_key, run_idempotent
@@ -32,12 +32,13 @@ async def get_control(services: ServicesDep, principal: ReadPrincipal) -> Contro
     },
     openapi_extra=mutation_headers(if_match=False),
 )
-async def claim_control(request: Request, services: ServicesDep, principal: EditPrincipal) -> JSONResponse:
-    """Take control when nobody holds it. Needs the Edit role.
+async def claim_control(request: Request, services: ServicesDep, principal: OperatePrincipal) -> JSONResponse:
+    """Take control when nobody holds it. Needs the Operate role.
 
-    Only the holder may edit the queue, start a queue execution or acknowledge recovery. Control does not expire;
-    it belongs to the principal, so every client acting as the principal shares it. If the caller already holds
-    control, the response is 200 with the same grant. Fails with `control_held` if someone else holds it.
+    Only the holder may approve or reject proposals, edit the queue, start a queue execution or acknowledge
+    recovery. Control does not expire; it belongs to the principal, so every client acting as the principal shares
+    it. If the caller already holds control, the response is 200 with the same grant. Fails with `control_held` if
+    someone else holds it.
     """
     key = require_idempotency_key(request)
 
@@ -56,9 +57,9 @@ async def claim_control(request: Request, services: ServicesDep, principal: Edit
     openapi_extra=mutation_headers(if_match=False),
 )
 async def release_control(
-    request: Request, services: ServicesDep, principal: EditPrincipal, body: ControlRelease | None = None
+    request: Request, services: ServicesDep, principal: OperatePrincipal, body: ControlRelease | None = None
 ) -> JSONResponse:
-    """Give up the caller's control. Needs the Edit role and control.
+    """Give up the caller's control. Needs the Operate role and control.
 
     Ends control for every client acting as the caller; what is queued or running stays as it is. A body naming
     `control_uid` releases only that grant, so a client ends only control it claimed: if the caller holds another
@@ -84,9 +85,9 @@ async def release_control(
     openapi_extra=mutation_headers(if_match=False),
 )
 async def take_control(
-    request: Request, body: ControlTakeover, services: ServicesDep, principal: RunPrincipal
+    request: Request, body: ControlTakeover, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Take control from whoever holds it, with a note saying why. Needs the Run role.
+    """Take control from whoever holds it, with a note saying why. Needs the Operate role.
 
     The note and the previous holder are recorded in a `control.taken` event; what is queued or running stays as
     it is. If the caller already holds control, nothing changes.

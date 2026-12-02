@@ -25,7 +25,7 @@ from pydantic import BaseModel
 from ..identity import Principal
 from ..store import IdempotencyScope, StoredResponse, Transaction
 from .dependencies import Services
-from .errors import ApiError
+from .errors import ApiError, error_responses
 
 _IDEMPOTENCY_KEY_PATTERN = "[!-~]{1,255}"  # visible ASCII
 # One strong entity tag of a queue revision: "*", weak tags and lists would bypass concurrency control.
@@ -39,6 +39,22 @@ REVISION_ERRORS = ("precondition_required", "invalid_if_match", "stale_revision"
 """Errors of the ``If-Match`` check, which every queue mutation but a stop of an attempt may return."""
 QUEUE_EDIT_ERRORS = (*REVISION_ERRORS, "control_required")
 """Errors every queue mutation that needs control may return, besides `IDEMPOTENCY_ERRORS`."""
+
+_ETAG_HEADER = {
+    "description": 'Queue revision the response reflects, e.g. `"qrev-7"`; send it as `If-Match` on the next'
+    " edit.",
+    "schema": {"type": "string"},
+}
+
+
+def tagged_responses(status_code: int, *codes: str) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI ``responses`` of a route whose success carries the queue revision as ``ETag``."""
+    return {status_code: {"headers": {"ETag": _ETAG_HEADER}}, **error_responses(*codes)}
+
+
+def queue_edit_responses(status_code: int, *codes: str) -> dict[int | str, dict[str, Any]]:
+    """OpenAPI ``responses`` of a queue mutation that needs control and may also fail with ``codes``."""
+    return tagged_responses(status_code, *IDEMPOTENCY_ERRORS, *QUEUE_EDIT_ERRORS, *codes)
 
 
 def mutation_headers(*, if_match: bool) -> dict[str, Any]:

@@ -24,12 +24,18 @@ from ..store import (
     FailurePolicy,
     OperationRecord,
     OperationState,
+    ProposalRecord,
+    ProposalState,
+    ProposedOperation,
     QueueExecutionRecord,
     QueueExecutionState,
     QueueSnapshot,
 )
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+
+MAX_PROPOSAL_OPERATIONS = 100
+"""Most operations one proposal may hold."""
 
 
 def utc(microseconds: int) -> datetime:
@@ -102,6 +108,36 @@ class QueueExecutionStart(_RequestBody):
     """Whether a failed operation stops the queue."""
 
 
+class ProposalSubmission(_RequestBody):
+    """Work proposed for the queue: why, and which operations to run, in order."""
+
+    note: _Note
+    """Why the work is proposed; shown to the operator who decides."""
+    operations: list[OperationSubmission] = Field(min_length=1, max_length=MAX_PROPOSAL_OPERATIONS)
+    """Operations to append to the queue if approved, first to run first; each must match the catalog."""
+
+
+class ProposalRevision(ProposalSubmission):
+    """A new version of a pending proposal, replacing its note and operations."""
+
+    version: int = Field(ge=1)
+    """The version revised; refused with `stale_proposal` if it has changed."""
+
+
+class ProposalVersion(_RequestBody):
+    """A decision on a pending proposal, naming the version it is based on."""
+
+    version: int = Field(ge=1)
+    """The proposal version reviewed; refused with `stale_proposal` if it has changed."""
+
+
+class ProposalRejection(ProposalVersion):
+    """Refuse a pending proposal."""
+
+    note: _Note
+    """Why it is refused; recorded in the proposal and the `proposal.rejected` event."""
+
+
 class OperationView(_Model):
     """One submitted operation, in any state."""
 
@@ -116,10 +152,9 @@ class OperationView(_Model):
     descriptor_sha256: str
     """Identifies the catalog descriptor the parameters were validated against."""
     submitted_by: str
-    """Principal that submitted it."""
+    """Person who put it in the queue, by adding it or by approving its proposal."""
     submitted_via: str
-    """Client application it was submitted through: the principal's own client, or an agent acting on its
-    behalf."""
+    """Client application it was added or approved through."""
     submitted_at: datetime
     """When it was submitted."""
     state: OperationState
@@ -128,6 +163,8 @@ class OperationView(_Model):
     """When its state last changed."""
     replaced_by: str | None
     """The operation that took its place, if it was replaced."""
+    proposal_uid: str | None
+    """Proposal it was approved from; null if added directly."""
 
     @classmethod
     def from_record(cls, record: OperationRecord) -> OperationView:
@@ -143,6 +180,7 @@ class OperationView(_Model):
             state=record.state,
             updated_at=utc(record.updated_at),
             replaced_by=record.replaced_by,
+            proposal_uid=record.proposal_uid,
         )
 
 
@@ -160,6 +198,85 @@ class QueueView(_Model):
             revision=snapshot.revision,
             operations=[OperationView.from_record(record) for record in snapshot.pending],
         )
+
+
+class ProposedOperationView(_Model):
+    """One operation of a proposal."""
+
+    operation_id: str
+    """Which catalog operation it would run."""
+    operation_version: str
+    """Which version of that operation."""
+    parameters: dict[str, Any]
+    """Arguments it would run with."""
+    descriptor_sha256: str
+    """Identifies the catalog descriptor the parameters were validated against when proposed; approval
+    validates them again against the current catalog."""
+
+    @classmethod
+    def from_record(cls, record: ProposedOperation) -> ProposedOperationView:
+        return cls(
+            operation_id=record.operation_id,
+            operation_version=record.operation_version,
+            parameters=record.parameters,
+            descriptor_sha256=record.descriptor_sha256,
+        )
+
+
+class ProposalView(_Model):
+    """Work proposed for the queue; it runs only once an operator approves it."""
+
+    proposal_uid: str
+    """Identifies the proposal for its whole life."""
+    version: int
+    """Starts at 1 and grows with each revision; revising, withdrawing and deciding name it."""
+    state: ProposalState
+    """Where it is in its lifecycle."""
+    note: str
+    """Why the work is proposed."""
+    operations: list[ProposedOperationView]
+    """Operations to append to the queue if approved, first to run first."""
+    proposed_by: str
+    """Principal that proposed it."""
+    proposed_via: str
+    """Client application its current version was proposed through."""
+    created_at: datetime
+    """When it was first proposed."""
+    updated_at: datetime
+    """When it last changed."""
+    decided_by: str | None
+    """Principal that approved or rejected it; null while pending or if withdrawn."""
+    decided_via: str | None
+    """Client application it was approved or rejected through."""
+    decision_note: str | None
+    """Why it was rejected; null unless rejected."""
+    operation_uids: list[str] | None
+    """Operations its approval added to the queue, in order; null unless approved."""
+
+    @classmethod
+    def from_record(cls, record: ProposalRecord) -> ProposalView:
+        return cls(
+            proposal_uid=record.proposal_uid,
+            version=record.version,
+            state=record.state,
+            note=record.note,
+            operations=[ProposedOperationView.from_record(operation) for operation in record.operations],
+            proposed_by=record.proposed_by,
+            proposed_via=record.proposed_via,
+            created_at=utc(record.created_at),
+            updated_at=utc(record.updated_at),
+            decided_by=record.decided_by,
+            decided_via=record.decided_via,
+            decision_note=record.decision_note,
+            operation_uids=None if record.operation_uids is None else list(record.operation_uids),
+        )
+
+
+class ProposalList(_Model):
+    """Proposals in one state, newest first."""
+
+    proposals: list[ProposalView]
+    """The proposals; empty when there are none."""
 
 
 class ControlView(_Model):
@@ -294,6 +411,8 @@ class EventView(_Model):
     """The queue execution it concerns, if any."""
     attempt_uid: str | None
     """The attempt it concerns, if any."""
+    proposal_uid: str | None
+    """The proposal it concerns, if any."""
     queue_revision: int
     """Queue revision after it happened."""
     payload: dict[str, Any]
@@ -311,6 +430,7 @@ class EventView(_Model):
             operation_uid=record.operation_uid,
             queue_execution_uid=record.queue_execution_uid,
             attempt_uid=record.attempt_uid,
+            proposal_uid=record.proposal_uid,
             queue_revision=record.queue_revision,
             payload=record.payload,
         )

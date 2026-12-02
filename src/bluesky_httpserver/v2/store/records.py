@@ -109,6 +109,16 @@ class EventType(StrEnum):
         The principal holding control gave it up.
     CONTROL_TAKEN
         A principal took control, from its holder if anyone held it, with a note saying why.
+    PROPOSAL_SUBMITTED
+        A principal proposed operations for the queue.
+    PROPOSAL_REVISED
+        The proposer replaced a pending proposal's note and operations.
+    PROPOSAL_WITHDRAWN
+        The proposer withdrew a pending proposal.
+    PROPOSAL_REJECTED
+        An operator rejected a pending proposal, with a note saying why.
+    PROPOSAL_APPROVED
+        An operator approved a pending proposal; its operations were added to the end of the queue.
     WORKER_FENCED
         A principal acknowledged recovery while RE Manager reported the worker idle; the block was cleared.
     """
@@ -133,6 +143,11 @@ class EventType(StrEnum):
     CONTROL_CLAIMED = "control.claimed"
     CONTROL_RELEASED = "control.released"
     CONTROL_TAKEN = "control.taken"
+    PROPOSAL_SUBMITTED = "proposal.submitted"
+    PROPOSAL_REVISED = "proposal.revised"
+    PROPOSAL_WITHDRAWN = "proposal.withdrawn"
+    PROPOSAL_REJECTED = "proposal.rejected"
+    PROPOSAL_APPROVED = "proposal.approved"
     WORKER_FENCED = "worker.fenced"
 
 
@@ -204,6 +219,27 @@ class AttemptState(StrEnum):
     UNKNOWN = "unknown"
 
 
+class ProposalState(StrEnum):
+    """Where a proposal is in its lifecycle.
+
+    Attributes
+    ----------
+    PENDING
+        Waiting for an operator's decision; its proposer may still revise or withdraw it.
+    WITHDRAWN
+        Withdrawn by its proposer; will not run.
+    REJECTED
+        Refused by an operator; will not run.
+    APPROVED
+        Approved by an operator; its operations were added to the queue.
+    """
+
+    PENDING = "pending"
+    WITHDRAWN = "withdrawn"
+    REJECTED = "rejected"
+    APPROVED = "approved"
+
+
 @dataclass(frozen=True)
 class OperationRecord:
     """One submitted unit of work; what to run never changes after submission.
@@ -221,9 +257,9 @@ class OperationRecord:
     descriptor_sha256 : str
         Identifies the descriptor the parameters were validated against.
     submitted_by : str
-        Who submitted it.
+        Who put it in the queue, by adding it or by approving its proposal.
     submitted_via : str
-        Client application it was submitted through: the submitter's own client or an agent acting for it.
+        Client application it was added or approved through.
     submitted_at : int
         When it was submitted.
     state : OperationState
@@ -232,6 +268,8 @@ class OperationRecord:
         When its state last changed.
     replaced_by : str or None
         The operation that superseded it, if replaced.
+    proposal_uid : str or None
+        The proposal it was approved from; None if it was added directly.
     """
 
     operation_uid: str
@@ -245,6 +283,7 @@ class OperationRecord:
     state: OperationState
     updated_at: int
     replaced_by: str | None
+    proposal_uid: str | None
 
 
 @dataclass(frozen=True)
@@ -261,6 +300,77 @@ class QueueSnapshot:
 
     revision: int
     pending: tuple[OperationRecord, ...]
+
+
+@dataclass(frozen=True)
+class ProposedOperation:
+    """One operation of a proposal, validated against the catalog when proposed.
+
+    Attributes
+    ----------
+    operation_id : str
+        Which catalog operation to run.
+    operation_version : str
+        Which version of that operation to run.
+    parameters : dict
+        Arguments to run it with.
+    descriptor_sha256 : str
+        Identifies the descriptor the parameters were validated against.
+    """
+
+    operation_id: str
+    operation_version: str
+    parameters: dict[str, Any]
+    descriptor_sha256: str
+
+
+@dataclass(frozen=True)
+class ProposalRecord:
+    """Work proposed for the queue; it runs only once an operator approves it.
+
+    Attributes
+    ----------
+    proposal_uid : str
+        Identifies the proposal for its whole life.
+    version : int
+        Starts at 1 and grows with each revision; decisions name the version they were based on.
+    state : ProposalState
+        Where it is in its lifecycle.
+    note : str
+        Why the work is proposed.
+    operations : tuple of ProposedOperation
+        The operations to add to the queue, in order.
+    proposed_by : str
+        Who proposed it.
+    proposed_via : str
+        Client application its current version was proposed through.
+    created_at : int
+        When it was first proposed.
+    updated_at : int
+        When it last changed.
+    decided_by : str or None
+        Who approved or rejected it; None while undecided or if withdrawn.
+    decided_via : str or None
+        Client application it was approved or rejected through.
+    decision_note : str or None
+        Why it was rejected; None unless rejected.
+    operation_uids : tuple of str or None
+        The operations its approval added to the queue, in order; None unless approved.
+    """
+
+    proposal_uid: str
+    version: int
+    state: ProposalState
+    note: str
+    operations: tuple[ProposedOperation, ...]
+    proposed_by: str
+    proposed_via: str
+    created_at: int
+    updated_at: int
+    decided_by: str | None
+    decided_via: str | None
+    decision_note: str | None
+    operation_uids: tuple[str, ...] | None
 
 
 @dataclass(frozen=True)
@@ -377,6 +487,8 @@ class EventRecord:
         The queue execution it concerns, if any.
     attempt_uid : str or None
         The attempt it concerns, if any.
+    proposal_uid : str or None
+        The proposal it concerns, if any.
     queue_revision : int
         Queue revision after it happened.
     payload : dict
@@ -392,6 +504,7 @@ class EventRecord:
     operation_uid: str | None
     queue_execution_uid: str | None
     attempt_uid: str | None
+    proposal_uid: str | None
     queue_revision: int
     payload: dict[str, Any]
 

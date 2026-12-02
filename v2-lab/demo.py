@@ -37,7 +37,7 @@ def newest_event_id(client: QueueServerClient) -> int:
 
 def main() -> None:
     detectors = sys.argv[1:] or ["xas_det"]
-    with QueueServerClient(CONTROLLER_URL, lambda: mint("alice", "admin")) as client:
+    with QueueServerClient(CONTROLLER_URL, lambda: mint("alice", "operate")) as client:
         wait_until_ready(client)
         catalog = client.catalog()
         print("catalog:", ", ".join(f"{d.operation_id} v{d.operation_version}" for d in catalog.operations))

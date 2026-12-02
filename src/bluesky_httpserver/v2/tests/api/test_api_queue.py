@@ -54,7 +54,8 @@ async def test_submit(client):
         ("alice", '"qrev-0"', {**SUBMISSION, "submitted_by": "eve"}, 422, "invalid_request", None),
         ("alice", None, SUBMISSION, 428, "precondition_required", None),
         ("alice", "*", SUBMISSION, 400, "invalid_if_match", None),
-        ("bob", '"qrev-0"', SUBMISSION, 403, "control_required", None),
+        ("bob", '"qrev-0"', SUBMISSION, 403, "insufficient_role", None),
+        ("carol", '"qrev-0"', SUBMISSION, 403, "control_required", None),
         ("reader", '"qrev-0"', SUBMISSION, 403, "insufficient_role", None),
     ],
 )

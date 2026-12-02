@@ -46,6 +46,29 @@ _MIGRATION_1 = Migration(
         INSERT INTO store_metadata(singleton, queue_revision) VALUES (1, 0)
         """,
         """
+        CREATE TABLE proposals(
+            proposal_uid TEXT PRIMARY KEY,
+            version INTEGER NOT NULL CHECK(version >= 1),
+            state TEXT NOT NULL CHECK(state IN ('pending', 'withdrawn', 'rejected', 'approved')),
+            note TEXT NOT NULL,
+            operations_json TEXT NOT NULL,
+            proposed_by TEXT NOT NULL,
+            proposed_via TEXT NOT NULL,
+            created_at INTEGER NOT NULL CHECK(created_at >= 0),
+            updated_at INTEGER NOT NULL CHECK(updated_at >= created_at),
+            decided_by TEXT,
+            decided_via TEXT,
+            decision_note TEXT,
+            operation_uids_json TEXT,
+            CHECK((state IN ('rejected', 'approved')) = (decided_by IS NOT NULL AND decided_via IS NOT NULL)),
+            CHECK((state = 'rejected') = (decision_note IS NOT NULL)),
+            CHECK((state = 'approved') = (operation_uids_json IS NOT NULL))
+        )
+        """,
+        """
+        CREATE INDEX proposals_by_state ON proposals(state, created_at)
+        """,
+        """
         CREATE TABLE operations(
             operation_uid TEXT PRIMARY KEY,
             operation_id TEXT NOT NULL,
@@ -61,6 +84,7 @@ _MIGRATION_1 = Migration(
             )),
             updated_at INTEGER NOT NULL CHECK(updated_at >= submitted_at),
             replaced_by TEXT UNIQUE REFERENCES operations(operation_uid),
+            proposal_uid TEXT REFERENCES proposals(proposal_uid),
             CHECK((state = 'replaced') = (replaced_by IS NOT NULL))
         )
         """,
@@ -126,6 +150,7 @@ _MIGRATION_1 = Migration(
             operation_uid TEXT REFERENCES operations(operation_uid),
             queue_execution_uid TEXT REFERENCES queue_executions(queue_execution_uid),
             attempt_uid TEXT REFERENCES attempts(attempt_uid),
+            proposal_uid TEXT REFERENCES proposals(proposal_uid),
             queue_revision INTEGER NOT NULL CHECK(queue_revision >= 0),
             payload_json TEXT NOT NULL
         )
@@ -147,7 +172,7 @@ _MIGRATION_1 = Migration(
         """
         CREATE TRIGGER operations_identity_immutable
         BEFORE UPDATE OF operation_uid, operation_id, operation_version, parameters_json,
-                         descriptor_sha256, submitted_by, submitted_via, submitted_at
+                         descriptor_sha256, submitted_by, submitted_via, submitted_at, proposal_uid
         ON operations
         BEGIN
             SELECT RAISE(ABORT, 'operation identity is immutable');
@@ -158,6 +183,21 @@ _MIGRATION_1 = Migration(
         BEFORE DELETE ON operations
         BEGIN
             SELECT RAISE(ABORT, 'operations cannot be deleted');
+        END
+        """,
+        """
+        CREATE TRIGGER proposals_identity_immutable
+        BEFORE UPDATE OF proposal_uid, proposed_by, created_at
+        ON proposals
+        BEGIN
+            SELECT RAISE(ABORT, 'proposal identity is immutable');
+        END
+        """,
+        """
+        CREATE TRIGGER proposals_history_preserved
+        BEFORE DELETE ON proposals
+        BEGIN
+            SELECT RAISE(ABORT, 'proposals cannot be deleted');
         END
         """,
         """

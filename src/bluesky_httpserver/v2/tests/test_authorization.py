@@ -35,10 +35,12 @@ def test_bearer_token_refused(authorization, reason):
     "held, required, allowed",
     [
         (Role.READ, Role.READ, True),
-        (Role.READ, Role.EDIT, False),
-        (Role.RUN, Role.EDIT, True),
-        (Role.RUN, Role.ADMIN, False),
-        (Role.ADMIN, Role.RUN, True),
+        (Role.READ, Role.PROPOSE, False),
+        (Role.PROPOSE, Role.PROPOSE, True),
+        (Role.PROPOSE, Role.OPERATE, False),
+        (Role.OPERATE, Role.PROPOSE, True),
+        (Role.OPERATE, Role.ADMIN, False),
+        (Role.ADMIN, Role.OPERATE, True),
         (None, Role.READ, False),
     ],
 )

@@ -67,7 +67,7 @@ def error_code(response: httpx.Response) -> str:
 )
 async def test_stop_attempt(client, relay, worker, route, field):
     a = await dispatched(client, worker)
-    # Carol has the Run role but not control, which alice holds: a stop needs only the role.
+    # Carol has the Operate role but not control, which alice holds: a stop needs only the role.
     response = await stop_attempt(client, route, a, "carol")
     assert response.status_code == 202
     assert response.headers["ETag"]
@@ -76,7 +76,7 @@ async def test_stop_attempt(client, relay, worker, route, field):
     forbidden = await stop_attempt(client, route, a, "bob")
     assert forbidden.status_code == 403
     assert error_code(forbidden) == "insufficient_role"
-    assert forbidden.json()["error"]["details"]["required_role"] == "QueueServer.Run"
+    assert forbidden.json()["error"]["details"]["required_role"] == "QueueServer.Operate"
 
     missing = await stop_attempt(client, route, "no-such-attempt", "alice")
     assert (missing.status_code, error_code(missing)) == (404, "not_found")

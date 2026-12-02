@@ -16,6 +16,8 @@ from bluesky_httpserver.v2.store import (
     ControlRecord,
     FailurePolicy,
     OperationRecord,
+    ProposalRecord,
+    ProposedOperation,
     QueueExecutionRecord,
     QueueSnapshot,
     Store,
@@ -134,6 +136,37 @@ async def submit(
             operation_version="1",
             parameters=parameters or {"num": 1},
             descriptor_sha256="0" * 64,
+        )
+    )
+
+
+async def propose(
+    store: Store,
+    operations: Sequence[ProposedOperation] | None = None,
+    note: str = "why",
+    *,
+    principal: str = "bob",
+    client_id: str = CLIENT,
+) -> ProposalRecord:
+    """Propose ``operations``, by default two ``demo.count``s with ``num`` 1 and 2."""
+    if operations is None:
+        operations = [ProposedOperation("demo.count", "1", {"num": n}, "0" * 64) for n in (1, 2)]
+    return await store.write(
+        lambda tx: tx.propose(principal=principal, client_id=client_id, note=note, operations=operations)
+    )
+
+
+async def approve(
+    store: Store, revision: int, proposal_uid: str, version: int = 1, *, principal: str = "alice"
+) -> tuple[ProposalRecord, int]:
+    return await store.write(
+        lambda tx: tx.approve_proposal(
+            principal=principal,
+            client_id=CLIENT,
+            expected_revision=revision,
+            proposal_uid=proposal_uid,
+            version=version,
+            validate=lambda operations: ["0" * 64] * len(operations),
         )
     )
 

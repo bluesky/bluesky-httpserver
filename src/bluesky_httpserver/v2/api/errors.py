@@ -29,9 +29,13 @@ from ..store import (
     IdempotencyConflict,
     InvalidReorder,
     NotBlocked,
+    NotProposer,
     OperationNotFound,
     OperationNotPending,
+    ProposalNotFound,
+    ProposalNotPending,
     QueueEmpty,
+    StaleProposal,
     StaleRevision,
 )
 from .models import ErrorBody, ErrorEnvelope, utc
@@ -85,10 +89,19 @@ ERRORS: dict[str, ErrorCode] = {
         "The queue changed after the `If-Match` revision and nothing was written; the `ETag` header and"
         " `details.current_revision` give the current revision. Re-read before deciding again.",
     ),
-    "not_found": ErrorCode(404, "No such route, operation, attempt or queue execution."),
+    "not_found": ErrorCode(404, "No such route, operation, attempt, queue execution or proposal."),
     "method_not_allowed": ErrorCode(405, "The route does not accept this method."),
     "operation_not_queued": ErrorCode(
         409, "The operation is no longer queued: it was cancelled or replaced, or has been taken to run."
+    ),
+    "not_proposer": ErrorCode(403, "Only the identity that made a proposal may revise or withdraw it."),
+    "proposal_not_pending": ErrorCode(
+        409, "The proposal is no longer pending: it was approved, rejected or withdrawn."
+    ),
+    "stale_proposal": ErrorCode(
+        409,
+        "The proposal changed after the `version` named and nothing was written; `details.current_version` gives"
+        " the current version. Re-read it before deciding again.",
     ),
     "invalid_reorder": ErrorCode(422, "`operation_uids` does not name every queued operation exactly once."),
     "unknown_operation": ErrorCode(
@@ -180,6 +193,9 @@ _CODES: dict[type[Exception], str] = {
     OperationNotFound: "not_found",
     ExecutionNotFound: "not_found",
     AttemptNotFound: "not_found",
+    ProposalNotFound: "not_found",
+    NotProposer: "not_proposer",
+    ProposalNotPending: "proposal_not_pending",
     OperationNotPending: "operation_not_queued",
     InvalidReorder: "invalid_reorder",
     ExecutionActive: "execution_active",
@@ -231,6 +247,10 @@ async def _stale_revision(request: Request, exc: StaleRevision) -> JSONResponse:
     )
 
 
+async def _stale_proposal(request: Request, exc: StaleProposal) -> JSONResponse:
+    return error_response(request, "stale_proposal", str(exc), details={"current_version": exc.current})
+
+
 async def _invalid_parameters(request: Request, exc: InvalidParameters) -> JSONResponse:
     return error_response(request, "invalid_parameters", str(exc), details={"errors": exc.errors})
 
@@ -266,6 +286,7 @@ def install_error_handlers(app: FastAPI) -> None:
     app.exception_handler(InsufficientRole)(_insufficient_role)
     app.exception_handler(ControlHeld)(_control_held)
     app.exception_handler(StaleRevision)(_stale_revision)
+    app.exception_handler(StaleProposal)(_stale_proposal)
     app.exception_handler(InvalidParameters)(_invalid_parameters)
     app.exception_handler(ApiError)(_api_error)
     app.exception_handler(RequestValidationError)(_request_validation)

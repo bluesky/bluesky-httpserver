@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from .records import AttemptState, OperationState, QueueExecutionState
+from .records import AttemptState, OperationState, ProposalState, QueueExecutionState
 
 
 class StoreError(Exception):
@@ -143,3 +143,31 @@ class DispatchBlocked(StoreError):
 class NotBlocked(StoreError):
     def __init__(self) -> None:
         super().__init__("no queue execution is blocked")
+
+
+class ProposalNotFound(StoreError):
+    def __init__(self, proposal_uid: str):
+        self.proposal_uid = proposal_uid
+        super().__init__(f"proposal {proposal_uid} does not exist")
+
+
+class NotProposer(StoreError):
+    def __init__(self, principal: str, proposal_uid: str):
+        self.principal = principal
+        self.proposal_uid = proposal_uid
+        super().__init__(f"{principal} did not make proposal {proposal_uid}")
+
+
+class ProposalNotPending(StoreError):
+    def __init__(self, proposal_uid: str, state: ProposalState):
+        self.proposal_uid = proposal_uid
+        self.state = state
+        super().__init__(f"proposal {proposal_uid} is {state.value}, not pending")
+
+
+class StaleProposal(StoreError):
+    def __init__(self, proposal_uid: str, expected: int, current: int):
+        self.proposal_uid = proposal_uid
+        self.expected = expected
+        self.current = current
+        super().__init__(f"proposal {proposal_uid} is at version {current}, not {expected}")

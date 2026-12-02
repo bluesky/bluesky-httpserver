@@ -13,18 +13,19 @@ class Role(IntEnum):
     Attributes
     ----------
     READ
-        Read the queue, operations, executions, attempts and events.
-    EDIT
-        Claim control and edit the queue.
-    RUN
-        Take control from its holder, and start and stop queue executions.
+        Read the queue, proposals, operations, executions, attempts and events.
+    PROPOSE
+        Make, revise and withdraw its own proposals.
+    OPERATE
+        Claim, release and take control; with control, approve and reject proposals, edit the queue, start a queue
+        execution and acknowledge recovery; stop at any time without control.
     ADMIN
-        Everything Run allows.
+        Manage access; no route needs it yet.
     """
 
     READ = 1
-    EDIT = 2
-    RUN = 3
+    PROPOSE = 2
+    OPERATE = 3
     ADMIN = 4
 
     @property

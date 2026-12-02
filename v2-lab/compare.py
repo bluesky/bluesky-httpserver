@@ -239,7 +239,7 @@ class Lab:
 
     def v2_token(self, user: str) -> str:
         if user not in self._v2_tokens:
-            self._v2_tokens[user] = lab.mint(user, "read" if user == "viewer" else "run", _TOKEN_SECONDS)
+            self._v2_tokens[user] = lab.mint(user, "read" if user == "viewer" else "operate", _TOKEN_SECONDS)
         return self._v2_tokens[user]
 
     async def v2(self, user: str, url: str = lab.CONTROLLER_URL) -> AsyncQueueServerClient:

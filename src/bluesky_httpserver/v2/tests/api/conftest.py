@@ -23,16 +23,17 @@ from ..fake_relay import FakeRelay
 
 class FakeAuthenticator:
     """Accepts each name in `ROLES` as a token for that principal, acting through `CLIENT`, and each name in
-    `AGENTS` as a token of an agent acting on a principal's behalf; ``idp-down`` fails to verify.
+    `AGENTS` as a token of an agent acting on a principal's behalf, whose client caps it at Propose; ``idp-down``
+    fails to verify.
 
     The store fixture gives alice control; carol has alice's role but not control.
     """
 
     ROLES: dict[str, Role | None] = {
         "reader": Role.READ,
-        "alice": Role.RUN,
-        "bob": Role.EDIT,
-        "carol": Role.RUN,
+        "alice": Role.OPERATE,
+        "bob": Role.PROPOSE,
+        "carol": Role.OPERATE,
         "admin": Role.ADMIN,
         "nobody": None,
     }
@@ -47,9 +48,9 @@ class FakeAuthenticator:
             raise IdentityProviderUnavailable()
         if token in self.AGENTS:
             principal = self.AGENTS[token]
-            return Principal(
-                id=principal, client_id=self.AGENT_CLIENT, role=self.ROLES[principal], expires_at=self.expires_at
-            )
+            role = self.ROLES[principal]
+            capped = None if role is None else min(role, Role.PROPOSE)
+            return Principal(id=principal, client_id=self.AGENT_CLIENT, role=capped, expires_at=self.expires_at)
         if token in self.ROLES:
             return Principal(id=token, client_id=CLIENT, role=self.ROLES[token], expires_at=self.expires_at)
         raise AuthenticationFailed("invalid token signature")

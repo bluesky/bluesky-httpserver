@@ -2,12 +2,14 @@
 
 Every successful change is one SQLite transaction holding the domain change and its events. Every change of the
 queue, its operations, executions or attempts bumps ``queue_revision`` exactly once and stamps its events with the
-new revision. Changes of control stamp theirs with the current revision. A rejected change writes nothing.
+new revision. Changes of control, and changes of proposals other than approval, stamp theirs with the current
+revision. A rejected change writes nothing.
 """
 
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import os
 import sqlite3
@@ -33,9 +35,13 @@ from .errors import (
     InvalidReorder,
     MigrationRequired,
     NotBlocked,
+    NotProposer,
     OperationNotFound,
     OperationNotPending,
+    ProposalNotFound,
+    ProposalNotPending,
     QueueEmpty,
+    StaleProposal,
     StaleRevision,
     StoreError,
 )
@@ -53,6 +59,9 @@ from .records import (
     IdempotentResult,
     OperationRecord,
     OperationState,
+    ProposalRecord,
+    ProposalState,
+    ProposedOperation,
     QueueExecutionRecord,
     QueueExecutionState,
     QueueSnapshot,
@@ -137,6 +146,26 @@ def _row_to_operation(row: sqlite3.Row) -> OperationRecord:
         state=OperationState(row["state"]),
         updated_at=row["updated_at"],
         replaced_by=row["replaced_by"],
+        proposal_uid=row["proposal_uid"],
+    )
+
+
+def _row_to_proposal(row: sqlite3.Row) -> ProposalRecord:
+    operation_uids = row["operation_uids_json"]
+    return ProposalRecord(
+        proposal_uid=row["proposal_uid"],
+        version=row["version"],
+        state=ProposalState(row["state"]),
+        note=row["note"],
+        operations=tuple(ProposedOperation(**operation) for operation in json.loads(row["operations_json"])),
+        proposed_by=row["proposed_by"],
+        proposed_via=row["proposed_via"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        decided_by=row["decided_by"],
+        decided_via=row["decided_via"],
+        decision_note=row["decision_note"],
+        operation_uids=None if operation_uids is None else tuple(json.loads(operation_uids)),
     )
 
 
@@ -186,6 +215,7 @@ def _row_to_event(row: sqlite3.Row) -> EventRecord:
         operation_uid=row["operation_uid"],
         queue_execution_uid=row["queue_execution_uid"],
         attempt_uid=row["attempt_uid"],
+        proposal_uid=row["proposal_uid"],
         queue_revision=row["queue_revision"],
         payload=json.loads(row["payload_json"]),
     )
@@ -574,6 +604,53 @@ class ReadTransaction:
         self._require_active()
         row = await _fetchone(self._conn, "SELECT * FROM control")
         return None if row is None else _row_to_control(row)
+
+    async def proposal(self, proposal_uid: str) -> ProposalRecord:
+        """Return one proposal in any state.
+
+        Parameters
+        ----------
+        proposal_uid : str
+            Proposal to look up.
+
+        Returns
+        -------
+        ProposalRecord
+
+        Raises
+        ------
+        ProposalNotFound
+            ``proposal_uid`` does not exist.
+        """
+        self._require_active()
+        row = await _fetchone(self._conn, "SELECT * FROM proposals WHERE proposal_uid=?", (proposal_uid,))
+        if row is None:
+            raise ProposalNotFound(proposal_uid)
+        return _row_to_proposal(row)
+
+    async def proposals(
+        self, state: ProposalState = ProposalState.PENDING, limit: int = 100
+    ) -> list[ProposalRecord]:
+        """Return the proposals in ``state``, newest first.
+
+        Parameters
+        ----------
+        state : ProposalState, optional
+            Which proposals to return.
+        limit : int, optional
+            Most proposals to return.
+
+        Returns
+        -------
+        list of ProposalRecord
+        """
+        self._require_active()
+        rows = await _fetchall(
+            self._conn,
+            "SELECT * FROM proposals WHERE state=? ORDER BY created_at DESC, proposal_uid DESC LIMIT ?",
+            (state.value, limit),
+        )
+        return [_row_to_proposal(row) for row in rows]
 
     async def queue_execution(self, queue_execution_uid: str) -> QueueExecutionRecord:
         """Return one queue execution in any state.
@@ -1070,6 +1147,325 @@ class Transaction(ReadTransaction):
             client_id=client_id,
         )
         return record
+
+    async def propose(
+        self, *, principal: str, client_id: str, note: str, operations: Sequence[ProposedOperation]
+    ) -> ProposalRecord:
+        """Propose operations for the queue; they run only once an operator approves the proposal.
+
+        Needs no control and leaves the queue as it is.
+
+        Parameters
+        ----------
+        principal : str
+            Principal proposing.
+        client_id : str
+            Client application the principal acts through.
+        note : str
+            Why the work is proposed.
+        operations : sequence of ProposedOperation
+            Operations validated against the catalog, in the order they should run.
+
+        Returns
+        -------
+        ProposalRecord
+            The new proposal, ``pending`` at version 1.
+        """
+        self._require_active()
+        proposal_uid = str(uuid.uuid4())
+        proposed = [dataclasses.asdict(operation) for operation in operations]
+        await self._conn.execute(
+            "INSERT INTO proposals(proposal_uid, version, state, note, operations_json, proposed_by, proposed_via,"
+            " created_at, updated_at) VALUES (?, 1, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                proposal_uid,
+                ProposalState.PENDING.value,
+                note,
+                _dumps(proposed),
+                principal,
+                client_id,
+                self._now,
+                self._now,
+            ),
+        )
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.PROPOSAL_SUBMITTED,
+            await self._revision(),
+            {"version": 1, "note": note, "operations": proposed},
+            client_id=client_id,
+            proposal_uid=proposal_uid,
+        )
+        return await self.proposal(proposal_uid)
+
+    async def revise_proposal(
+        self,
+        *,
+        principal: str,
+        client_id: str,
+        proposal_uid: str,
+        version: int,
+        note: str,
+        operations: Sequence[ProposedOperation],
+    ) -> ProposalRecord:
+        """Replace the note and operations of the caller's pending proposal, as its next version.
+
+        Parameters
+        ----------
+        principal : str
+            Principal that made the proposal.
+        client_id : str
+            Client application the principal acts through; becomes the proposal's ``proposed_via``.
+        proposal_uid : str
+            Pending proposal to revise.
+        version : int
+            The version the revision is based on.
+        note, operations
+            The new version, as for `propose`.
+
+        Returns
+        -------
+        ProposalRecord
+            The proposal at its new version.
+
+        Raises
+        ------
+        ProposalNotFound
+            ``proposal_uid`` does not exist.
+        NotProposer
+            ``principal`` did not make the proposal.
+        ProposalNotPending
+            The proposal is no longer pending.
+        StaleProposal
+            ``version`` is not the proposal's current version.
+        """
+        self._require_active()
+        record = await self._pending_proposal(proposal_uid, version, proposer=principal)
+        new_version = record.version + 1
+        proposed = [dataclasses.asdict(operation) for operation in operations]
+        await self._conn.execute(
+            "UPDATE proposals SET version=?, note=?, operations_json=?, proposed_via=?,"
+            " updated_at=MAX(?, created_at) WHERE proposal_uid=?",
+            (new_version, note, _dumps(proposed), client_id, self._now, proposal_uid),
+        )
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.PROPOSAL_REVISED,
+            await self._revision(),
+            {"version": new_version, "note": note, "operations": proposed},
+            client_id=client_id,
+            proposal_uid=proposal_uid,
+        )
+        return await self.proposal(proposal_uid)
+
+    async def withdraw_proposal(
+        self, *, principal: str, client_id: str, proposal_uid: str, version: int
+    ) -> ProposalRecord:
+        """Withdraw the caller's pending proposal; it will not run.
+
+        Parameters
+        ----------
+        principal : str
+            Principal that made the proposal.
+        client_id : str
+            Client application the principal acts through.
+        proposal_uid : str
+            Pending proposal to withdraw.
+        version : int
+            The version the withdrawal is based on.
+
+        Returns
+        -------
+        ProposalRecord
+            The proposal, now ``withdrawn``.
+
+        Raises
+        ------
+        ProposalNotFound, NotProposer, ProposalNotPending, StaleProposal
+            As for `revise_proposal`.
+        """
+        self._require_active()
+        record = await self._pending_proposal(proposal_uid, version, proposer=principal)
+        await self._conn.execute(
+            "UPDATE proposals SET state=?, updated_at=MAX(?, created_at) WHERE proposal_uid=?",
+            (ProposalState.WITHDRAWN.value, self._now, proposal_uid),
+        )
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.PROPOSAL_WITHDRAWN,
+            await self._revision(),
+            {"version": record.version},
+            client_id=client_id,
+            proposal_uid=proposal_uid,
+        )
+        return await self.proposal(proposal_uid)
+
+    async def reject_proposal(
+        self, *, principal: str, client_id: str, proposal_uid: str, version: int, note: str
+    ) -> ProposalRecord:
+        """Refuse a pending proposal, with a note saying why; it will not run.
+
+        Parameters
+        ----------
+        principal : str
+            Principal rejecting; must hold control.
+        client_id : str
+            Client application the principal acts through.
+        proposal_uid : str
+            Pending proposal to reject.
+        version : int
+            The version the decision is based on.
+        note : str
+            Why it is rejected; recorded in the proposal and its event.
+
+        Returns
+        -------
+        ProposalRecord
+            The proposal, now ``rejected``.
+
+        Raises
+        ------
+        ValueError
+            ``note`` is blank.
+        ControlRequired
+            ``principal`` does not hold control.
+        ProposalNotFound
+            ``proposal_uid`` does not exist.
+        ProposalNotPending
+            The proposal is no longer pending.
+        StaleProposal
+            ``version`` is not the proposal's current version.
+        """
+        self._require_active()
+        if not note.strip():
+            raise ValueError("rejection note must not be blank")
+        await self._require_control(principal)
+        record = await self._pending_proposal(proposal_uid, version)
+        await self._conn.execute(
+            "UPDATE proposals SET state=?, decided_by=?, decided_via=?, decision_note=?,"
+            " updated_at=MAX(?, created_at) WHERE proposal_uid=?",
+            (ProposalState.REJECTED.value, principal, client_id, note, self._now, proposal_uid),
+        )
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.PROPOSAL_REJECTED,
+            await self._revision(),
+            {"version": record.version, "note": note},
+            client_id=client_id,
+            proposal_uid=proposal_uid,
+        )
+        return await self.proposal(proposal_uid)
+
+    async def approve_proposal(
+        self,
+        *,
+        principal: str,
+        client_id: str,
+        expected_revision: int,
+        proposal_uid: str,
+        version: int,
+        validate: Callable[[Sequence[ProposedOperation]], Sequence[str]],
+    ) -> tuple[ProposalRecord, int]:
+        """Approve a pending proposal: append its operations to the end of the queue, in order.
+
+        The operations are submitted by ``principal``, through ``client_id``, and link back to the proposal. Like
+        any queue edit, the approval bumps the queue revision once; operations approved while a queue execution
+        is running run in it.
+
+        Parameters
+        ----------
+        principal : str
+            Principal approving; must hold control.
+        client_id : str
+            Client application the principal acts through.
+        expected_revision : int
+            Queue revision the approval is based on.
+        proposal_uid : str
+            Pending proposal to approve.
+        version : int
+            The version the decision is based on.
+        validate : callable
+            Validates the proposal's operations against the current catalog and returns the descriptor hash of
+            each, in order, or raises. Called after every other check, so a refusal writes nothing.
+
+        Returns
+        -------
+        record : ProposalRecord
+            The proposal, now ``approved``.
+        revision : int
+            The new queue revision.
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        StaleRevision
+            ``expected_revision`` is not the current revision.
+        ProposalNotFound
+            ``proposal_uid`` does not exist.
+        ProposalNotPending
+            The proposal is no longer pending.
+        StaleProposal
+            ``version`` is not the proposal's current version.
+        Exception
+            Whatever ``validate`` raises.
+        """
+        self._require_active()
+        await self._require_control(principal)
+        await self._check_revision(expected_revision)
+        record = await self._pending_proposal(proposal_uid, version)
+        descriptor_sha256s = validate(record.operations)
+        operations: list[OperationRecord] = []
+        for proposed, descriptor_sha256 in zip(record.operations, descriptor_sha256s, strict=True):
+            operation = await self._insert_operation(
+                principal,
+                client_id,
+                proposed.operation_id,
+                proposed.operation_version,
+                proposed.parameters,
+                descriptor_sha256,
+                proposal_uid=proposal_uid,
+            )
+            await self._conn.execute(
+                "INSERT INTO queue_entries(operation_uid, position)"
+                " VALUES (?, (SELECT COALESCE(MAX(position), -1) + 1 FROM queue_entries))",
+                (operation.operation_uid,),
+            )
+            operations.append(operation)
+        operation_uids = [operation.operation_uid for operation in operations]
+        await self._conn.execute(
+            "UPDATE proposals SET state=?, decided_by=?, decided_via=?, operation_uids_json=?,"
+            " updated_at=MAX(?, created_at) WHERE proposal_uid=?",
+            (ProposalState.APPROVED.value, principal, client_id, _dumps(operation_uids), self._now, proposal_uid),
+        )
+        revision = await self._bump_revision()
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.PROPOSAL_APPROVED,
+            revision,
+            {"version": record.version, "operation_uids": operation_uids},
+            client_id=client_id,
+            proposal_uid=proposal_uid,
+        )
+        queue_execution_uid = await self._running_execution_uid()
+        for operation in operations:
+            await self._append_event(
+                ActorKind.PRINCIPAL,
+                principal,
+                EventType.OPERATION_SUBMITTED,
+                revision,
+                {**_submitted_payload(operation), "proposal_uid": proposal_uid},
+                client_id=client_id,
+                operation_uid=operation.operation_uid,
+                queue_execution_uid=queue_execution_uid,
+                proposal_uid=proposal_uid,
+            )
+        return await self.proposal(proposal_uid), revision
 
     async def start_queue_execution(
         self,
@@ -1645,6 +2041,19 @@ class Transaction(ReadTransaction):
             raise ControlRequired(principal)
         return control
 
+    async def _pending_proposal(
+        self, proposal_uid: str, version: int, *, proposer: str | None = None
+    ) -> ProposalRecord:
+        # Checked in this order: exists, made by ``proposer`` (if given), pending, still at ``version``.
+        record = await self.proposal(proposal_uid)
+        if proposer is not None and record.proposed_by != proposer:
+            raise NotProposer(proposer, proposal_uid)
+        if record.state is not ProposalState.PENDING:
+            raise ProposalNotPending(proposal_uid, record.state)
+        if record.version != version:
+            raise StaleProposal(proposal_uid, version, record.version)
+        return record
+
     async def _grant_control(self, principal: str) -> ControlRecord:
         record = ControlRecord(str(uuid.uuid4()), principal, self._now)
         await self._conn.execute("DELETE FROM control")
@@ -1749,13 +2158,15 @@ class Transaction(ReadTransaction):
         operation_version: str,
         parameters: Mapping[str, Any],
         descriptor_sha256: str,
+        *,
+        proposal_uid: str | None = None,
     ) -> OperationRecord:
         operation_uid = str(uuid.uuid4())
         parameters_json = _dumps(dict(parameters))
         await self._conn.execute(
             "INSERT INTO operations(operation_uid, operation_id, operation_version, parameters_json,"
-            " descriptor_sha256, submitted_by, submitted_via, submitted_at, state, updated_at, replaced_by)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
+            " descriptor_sha256, submitted_by, submitted_via, submitted_at, state, updated_at, replaced_by,"
+            " proposal_uid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
             (
                 operation_uid,
                 operation_id,
@@ -1767,6 +2178,7 @@ class Transaction(ReadTransaction):
                 self._now,
                 OperationState.QUEUED.value,
                 self._now,
+                proposal_uid,
             ),
         )
         # Return the stored representation, identical to what a later read produces.
@@ -1782,6 +2194,7 @@ class Transaction(ReadTransaction):
             state=OperationState.QUEUED,
             updated_at=self._now,
             replaced_by=None,
+            proposal_uid=proposal_uid,
         )
 
     async def _append_event(
@@ -1796,12 +2209,13 @@ class Transaction(ReadTransaction):
         operation_uid: str | None = None,
         queue_execution_uid: str | None = None,
         attempt_uid: str | None = None,
+        proposal_uid: str | None = None,
     ) -> None:
         # ``client_id`` names the client a principal acted through; a CHECK requires it for exactly those events.
         await self._conn.execute(
             "INSERT INTO events(timestamp, actor_kind, actor_id, client_id, event_type, operation_uid,"
-            " queue_execution_uid, attempt_uid, queue_revision, payload_json)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " queue_execution_uid, attempt_uid, proposal_uid, queue_revision, payload_json)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 self._now,
                 actor_kind.value,
@@ -1811,6 +2225,7 @@ class Transaction(ReadTransaction):
                 operation_uid,
                 queue_execution_uid,
                 attempt_uid,
+                proposal_uid,
                 queue_revision,
                 _dumps(dict(payload)),
             ),

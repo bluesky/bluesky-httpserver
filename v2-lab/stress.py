@@ -399,7 +399,7 @@ def report(run: Run, args: argparse.Namespace, seconds: float, log: list[Event],
 
 async def stress(args: argparse.Namespace) -> bool:
     run = Run(rng=random.Random(args.seed), kinds=args.kinds)
-    stresser = mint("stress", "run", _TOKEN_SECONDS)
+    stresser = mint("stress", "operate", _TOKEN_SECONDS)
     async with contextlib.AsyncExitStack() as stack:
 
         async def client(token: str) -> AsyncQueueServerClient:
@@ -419,7 +419,7 @@ async def stress(args: argparse.Namespace) -> bool:
         stack.push_async_callback(_cancel, streams)
         editors = [await client(stresser) for _ in range(args.editors)]
         readers = [await client(viewer_token) for _ in range(args.readers)]
-        intruder = await client(mint("stress-intruder", "edit", _TOKEN_SECONDS))
+        intruder = await client(mint("stress-intruder", "operate", _TOKEN_SECONDS))
         viewer = await client(viewer_token)
 
         started = time.monotonic()

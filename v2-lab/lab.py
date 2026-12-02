@@ -51,7 +51,7 @@ AUDIENCE = "bluesky-httpserver-lab"
 # The client application the lab's scripts act through, named by each token's azp claim.
 CLIENT = "lab-cli"
 CONTROLLER_URL = "http://127.0.0.1:8000"
-ROLES = ("read", "edit", "run", "admin")
+ROLES = ("read", "propose", "operate", "admin")
 
 # bluesky-httpserver v1 in front of a second RE Manager in normal mode, for compare.py.
 V1_URL = "http://127.0.0.1:8010"
@@ -148,7 +148,7 @@ def init() -> None:
             _write_secret(V1_SETTINGS, _V1_SETTINGS.format(**{k: json.dumps(v) for k, v in yaml.items()}).encode())
 
 
-def mint(sub: str = "alice", role: str = "admin", ttl_seconds: int = 3600, client: str = CLIENT) -> str:
+def mint(sub: str = "alice", role: str = "operate", ttl_seconds: int = 3600, client: str = CLIENT) -> str:
     """Return an access token for ``sub``, acting through ``client``, that grants ``role`` and expires
     ``ttl_seconds`` from now."""
     key = _signing_key()
@@ -282,7 +282,7 @@ def main() -> None:
     commands.add_parser("issuer", help="serve the signing keys over HTTPS")
     token = commands.add_parser("token", help="print an access token")
     token.add_argument("--sub", default="alice", help="the caller (default: alice)")
-    token.add_argument("--role", choices=ROLES, default="admin", help="rights granted (default: admin)")
+    token.add_argument("--role", choices=ROLES, default="operate", help="rights granted (default: operate)")
     token.add_argument("--ttl", type=int, default=3600, help="seconds until it expires (default: 3600)")
     token.add_argument(
         "--client", default=CLIENT, help=f"the client application it acts through (default: {CLIENT})"

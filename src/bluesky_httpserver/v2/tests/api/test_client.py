@@ -164,6 +164,7 @@ async def test_queue_edits_track_the_revision(live: LiveController):
     async with (
         AsyncQueueServerClient(live.url, "alice") as editor,
         AsyncQueueServerClient(live.url, "alice") as rival,
+        AsyncQueueServerClient(live.url, "carol") as carol,
         AsyncQueueServerClient(live.url, "bob") as bob,
     ):
         await editor.claim_control()
@@ -186,11 +187,15 @@ async def test_queue_edits_track_the_revision(live: LiveController):
 
         with pytest.raises(StaleRevision):
             await editor.submit("demo.count", "1", {"num": 3}, revision=1)
+        await carol.queue()
+        with pytest.raises(ApiError) as refused:
+            await carol.submit("demo.count", "1", {"num": 3})
+        assert (refused.value.code, refused.value.status_code) == ("control_required", 403)
+        assert refused.value.request_id
         await bob.queue()
         with pytest.raises(ApiError) as refused:
             await bob.submit("demo.count", "1", {"num": 3})
-        assert (refused.value.code, refused.value.status_code) == ("control_required", 403)
-        assert refused.value.request_id
+        assert (refused.value.code, refused.value.status_code) == ("insufficient_role", 403)
 
 
 @pytest.mark.asyncio
@@ -236,15 +241,20 @@ async def test_submit_is_checked_against_the_catalog(live: LiveController):
 async def test_hold_control_releases_only_control_it_claimed(live: LiveController):
     async with (
         AsyncQueueServerClient(live.url, "alice") as alice,
+        AsyncQueueServerClient(live.url, "alice") as other_session,
         AsyncQueueServerClient(live.url, "agent-for-alice") as agent,
         AsyncQueueServerClient(live.url, "admin") as admin,
     ):
         async with alice.hold_control() as held:
-            # An agent acting for alice uses her control; leaving its context does not end it for her.
-            async with agent.hold_control() as shared:
+            # Another session of alice uses her control; leaving its context does not end it for her.
+            async with other_session.hold_control() as shared:
                 assert shared.control_uid == held.control_uid
             control = await alice.control()
             assert control is not None and control.control_uid == held.control_uid
+            # An agent acting for her is capped at proposing, so it cannot take part.
+            with pytest.raises(ApiError) as refused:
+                await agent.claim_control()
+            assert refused.value.code == "insufficient_role"
         # Leaving hers releases the control she claimed.
         assert await alice.control() is None
 
@@ -259,6 +269,33 @@ async def test_hold_control_releases_only_control_it_claimed(live: LiveControlle
             pass
         control = await alice.control()
         assert control is not None and control.control_uid == kept.control_uid
+
+
+@pytest.mark.asyncio
+async def test_agents_propose_and_operators_approve(live: LiveController):
+    async with (
+        AsyncQueueServerClient(live.url, "alice") as alice,
+        AsyncQueueServerClient(live.url, "agent-for-alice") as agent,
+    ):
+        proposal = await agent.propose(
+            "count twice", [("demo.count", "1", {"num": 1}), ("demo.count", "1", {"num": 2})]
+        )
+        assert (proposal.state, proposal.proposed_by, proposal.proposed_via) == ("pending", "alice", "agent")
+        with pytest.raises(InvalidParameters):
+            await agent.propose("bad", [("demo.count", "1", {"num": 0})])
+        with pytest.raises(ApiError) as refused:
+            await agent.approve_proposal(proposal.proposal_uid, 1, revision=0)
+        assert refused.value.code == "insufficient_role"
+
+        async with alice.hold_control():
+            read = await alice.queue()
+            approved = await alice.approve_proposal(proposal.proposal_uid, 1)
+            assert alice.revision == read.revision + 1
+            queued = (await alice.queue()).operations
+        assert approved.state == "approved"
+        assert [o.operation_uid for o in queued] == approved.operation_uids
+        assert {o.proposal_uid for o in queued} == {proposal.proposal_uid}
+        assert [p.proposal_uid for p in await agent.proposals("approved")] == [proposal.proposal_uid]
 
 
 @pytest.mark.asyncio
@@ -576,7 +613,7 @@ async def test_stop_now_ends_the_active_execution(live: LiveController):
         assert active.queue_execution.queue_execution_uid == execution.queue_execution_uid
         assert active.live_attempt.operation_uid == operation.operation_uid
 
-        # carol has the Run role but not control.
+        # carol has the Operate role but not control.
         attempt = await carol.stop_now(active.live_attempt.attempt_uid)
         assert attempt.stop_now_requested_at is not None and attempt.safe_stop_requested_at is None
         async with asyncio.timeout(10):

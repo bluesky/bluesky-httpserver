@@ -2,22 +2,22 @@
 
 Every queue mutation takes ``Idempotency-Key`` and ``If-Match``, except the stops of an attempt (safe stop and
 stop now), which take only ``Idempotency-Key``; its response carries the new revision as ``ETag``. Stops need the
-Run role but not control. Parameters are validated against the catalog inside the mutation's transaction, after
-any replay, so a retried request gets its original response even if the catalog has changed since. Likewise,
-recovery's fence check runs after any replay.
+Operate role but not control. Parameters are validated against the catalog inside the mutation's transaction,
+after any replay, so a retried request gets its original response even if the catalog has changed since.
+Likewise, recovery's fence check runs after any replay.
 """
 
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import Any, TypeVar
+from typing import TypeVar
 
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 from ..store import AttemptRecord, QueueExecutionRecord, ReadTransaction, Store, StoredResponse, Transaction
-from .dependencies import EditPrincipal, ReadPrincipal, RunPrincipal, ServicesDep
+from .dependencies import OperatePrincipal, ReadPrincipal, ServicesDep
 from .errors import error_responses, queue_etag
 from .models import (
     ActiveExecutionView,
@@ -33,33 +33,18 @@ from .models import (
 )
 from .preconditions import (
     IDEMPOTENCY_ERRORS,
-    QUEUE_EDIT_ERRORS,
     REVISION_ERRORS,
     expected_revision,
     mutation_headers,
+    queue_edit_responses,
     require_idempotency_key,
     run_idempotent,
+    tagged_responses,
 )
 
 T = TypeVar("T")
 
 router = APIRouter()
-
-_ETAG_HEADER = {
-    "description": 'Queue revision the response reflects, e.g. `"qrev-7"`; send it as `If-Match` on the next'
-    " edit.",
-    "schema": {"type": "string"},
-}
-
-
-def _tagged_responses(status_code: int, *codes: str) -> dict[int | str, dict[str, Any]]:
-    """OpenAPI ``responses`` of a route whose success carries the queue revision as ``ETag``."""
-    return {status_code: {"headers": {"ETag": _ETAG_HEADER}}, **error_responses(*codes)}
-
-
-def _edit_responses(status_code: int, *codes: str) -> dict[int | str, dict[str, Any]]:
-    """OpenAPI ``responses`` of a queue mutation that may also fail with ``codes``."""
-    return _tagged_responses(status_code, *IDEMPOTENCY_ERRORS, *QUEUE_EDIT_ERRORS, *codes)
 
 
 async def _read_with_revision(store: Store, read: Callable[[ReadTransaction], Awaitable[T]]) -> tuple[T, int]:
@@ -90,7 +75,7 @@ async def get_catalog(services: ServicesDep, principal: ReadPrincipal) -> Catalo
     return CatalogView.from_catalog(services.worker.catalog())
 
 
-@router.get("/queue", tags=["queue"], response_model=QueueView, responses=_tagged_responses(200))
+@router.get("/queue", tags=["queue"], response_model=QueueView, responses=tagged_responses(200))
 async def get_queue(services: ServicesDep, principal: ReadPrincipal) -> JSONResponse:
     """The queued operations in the order they will run.
 
@@ -104,13 +89,13 @@ async def get_queue(services: ServicesDep, principal: ReadPrincipal) -> JSONResp
     "/queue/reorder",
     tags=["queue"],
     response_model=QueueView,
-    responses=_edit_responses(200, "invalid_request", "invalid_reorder"),
+    responses=queue_edit_responses(200, "invalid_request", "invalid_reorder"),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def reorder_queue(
-    request: Request, body: ReorderRequest, services: ServicesDep, principal: EditPrincipal
+    request: Request, body: ReorderRequest, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Put the queued operations in a new order. Needs the Edit role and control."""
+    """Put the queued operations in a new order. Needs the Operate role and control."""
     key = require_idempotency_key(request)
     revision = expected_revision(request)
 
@@ -130,7 +115,7 @@ async def reorder_queue(
     "/operations/{operation_uid}",
     tags=["queue"],
     response_model=OperationView,
-    responses=_tagged_responses(200, "invalid_request", "not_found"),
+    responses=tagged_responses(200, "invalid_request", "not_found"),
 )
 async def get_operation(operation_uid: str, services: ServicesDep, principal: ReadPrincipal) -> JSONResponse:
     """One operation in any state, including cancelled, replaced and finished ones."""
@@ -143,15 +128,15 @@ async def get_operation(operation_uid: str, services: ServicesDep, principal: Re
     tags=["queue"],
     response_model=OperationView,
     status_code=201,
-    responses=_edit_responses(
+    responses=queue_edit_responses(
         201, "invalid_request", "unknown_operation", "invalid_parameters", "catalog_unavailable"
     ),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def submit_operation(
-    request: Request, body: OperationSubmission, services: ServicesDep, principal: EditPrincipal
+    request: Request, body: OperationSubmission, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Append an operation to the end of the queue. Needs the Edit role and control.
+    """Append an operation to the end of the queue. Needs the Operate role and control.
 
     `parameters` are validated against the operation's `parameters_schema` from `GET /api/v2/catalog`; if they
     do not match, nothing is written. An operation submitted while a queue execution is running runs in it.
@@ -179,7 +164,7 @@ async def submit_operation(
     "/operations/{operation_uid}",
     tags=["queue"],
     response_model=OperationView,
-    responses=_edit_responses(
+    responses=queue_edit_responses(
         200,
         "invalid_request",
         "unknown_operation",
@@ -195,9 +180,9 @@ async def replace_operation(
     request: Request,
     body: OperationSubmission,
     services: ServicesDep,
-    principal: EditPrincipal,
+    principal: OperatePrincipal,
 ) -> JSONResponse:
-    """Replace a queued operation by a new one at the same position. Needs the Edit role and control.
+    """Replace a queued operation by a new one at the same position. Needs the Operate role and control.
 
     Returns the new operation. The old one becomes `replaced`, and its `replaced_by` names the new one.
     """
@@ -225,13 +210,13 @@ async def replace_operation(
     "/operations/{operation_uid}",
     tags=["queue"],
     response_model=OperationView,
-    responses=_edit_responses(200, "invalid_request", "not_found", "operation_not_queued"),
+    responses=queue_edit_responses(200, "invalid_request", "not_found", "operation_not_queued"),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def cancel_operation(
-    operation_uid: str, request: Request, services: ServicesDep, principal: EditPrincipal
+    operation_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Remove a queued operation from the queue; it becomes `cancelled`. Needs the Edit role and control.
+    """Remove a queued operation from the queue; it becomes `cancelled`. Needs the Operate role and control.
 
     Only queued operations can be cancelled: once taken to run, an operation can no longer be edited.
     """
@@ -251,7 +236,7 @@ async def cancel_operation(
 
 
 @router.get(
-    "/active-execution", tags=["executions"], response_model=ActiveExecutionView, responses=_tagged_responses(200)
+    "/active-execution", tags=["executions"], response_model=ActiveExecutionView, responses=tagged_responses(200)
 )
 async def get_active_execution(services: ServicesDep, principal: ReadPrincipal) -> JSONResponse:
     """What runs now: the running or stopping queue execution and its claimed or running attempt.
@@ -278,7 +263,7 @@ async def get_active_execution(services: ServicesDep, principal: ReadPrincipal) 
     "/attempts/{attempt_uid}",
     tags=["executions"],
     response_model=AttemptView,
-    responses=_tagged_responses(200, "invalid_request", "not_found"),
+    responses=tagged_responses(200, "invalid_request", "not_found"),
 )
 async def get_attempt(attempt_uid: str, services: ServicesDep, principal: ReadPrincipal) -> JSONResponse:
     """One attempt to execute an operation; event `attempt_uid` fields name attempts."""
@@ -291,13 +276,13 @@ async def get_attempt(attempt_uid: str, services: ServicesDep, principal: ReadPr
     tags=["executions"],
     response_model=AttemptView,
     status_code=202,
-    responses=_tagged_responses(202, *IDEMPOTENCY_ERRORS, "invalid_request", "not_found", "attempt_not_live"),
+    responses=tagged_responses(202, *IDEMPOTENCY_ERRORS, "invalid_request", "not_found", "attempt_not_live"),
     openapi_extra=mutation_headers(if_match=False),
 )
 async def safe_stop_attempt(
-    attempt_uid: str, request: Request, services: ServicesDep, principal: RunPrincipal
+    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Stop a live attempt safely. Needs the Run role; control is not needed.
+    """Stop a live attempt safely. Needs the Operate role; control is not needed.
 
     The request is recorded at once; the controller then pauses the plan at its next checkpoint and aborts it.
     A plan in the middle of a move or a wait continues until its next checkpoint; `stop-now` interrupts it. If
@@ -320,13 +305,13 @@ async def safe_stop_attempt(
     tags=["executions"],
     response_model=AttemptView,
     status_code=202,
-    responses=_tagged_responses(202, *IDEMPOTENCY_ERRORS, "invalid_request", "not_found", "attempt_not_live"),
+    responses=tagged_responses(202, *IDEMPOTENCY_ERRORS, "invalid_request", "not_found", "attempt_not_live"),
     openapi_extra=mutation_headers(if_match=False),
 )
 async def stop_attempt_now(
-    attempt_uid: str, request: Request, services: ServicesDep, principal: RunPrincipal
+    attempt_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Stop a live attempt at once. Needs the Run role; control is not needed.
+    """Stop a live attempt at once. Needs the Operate role; control is not needed.
 
     The request is recorded at once; the controller then pauses the plan immediately, interrupting a move or a
     wait in progress, and aborts it. It also escalates a safe stop that has not taken effect yet. If the
@@ -348,7 +333,7 @@ async def stop_attempt_now(
     "/queue-executions/{queue_execution_uid}",
     tags=["executions"],
     response_model=QueueExecutionView,
-    responses=_tagged_responses(200, "invalid_request", "not_found"),
+    responses=tagged_responses(200, "invalid_request", "not_found"),
 )
 async def get_queue_execution(
     queue_execution_uid: str, services: ServicesDep, principal: ReadPrincipal
@@ -365,13 +350,13 @@ async def get_queue_execution(
     tags=["executions"],
     response_model=QueueExecutionView,
     status_code=201,
-    responses=_edit_responses(201, "invalid_request", "execution_active", "queue_empty", "dispatch_blocked"),
+    responses=queue_edit_responses(201, "invalid_request", "execution_active", "queue_empty", "dispatch_blocked"),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def start_queue_execution(
-    request: Request, body: QueueExecutionStart, services: ServicesDep, principal: RunPrincipal
+    request: Request, body: QueueExecutionStart, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Start running the queue, one operation at a time in queue order. Needs the Run role and control.
+    """Start running the queue, one operation at a time in queue order. Needs the Operate role and control.
 
     The execution also runs operations submitted after it started, and does not need control once started.
     It ends when no queued operation is left, when it is stopped, or when an operation fails under
@@ -393,16 +378,16 @@ async def start_queue_execution(
     "/queue-executions/{queue_execution_uid}/stop",
     tags=["executions"],
     response_model=QueueExecutionView,
-    responses=_tagged_responses(
+    responses=tagged_responses(
         200, *IDEMPOTENCY_ERRORS, *REVISION_ERRORS, "invalid_request", "not_found", "execution_not_running"
     ),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def stop_queue_execution(
-    queue_execution_uid: str, request: Request, services: ServicesDep, principal: RunPrincipal
+    queue_execution_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Stop a running queue execution once its current operation finishes. Needs the Run role; control is not
-    needed.
+    """Stop a running queue execution once its current operation finishes. Needs the Operate role; control is
+    not needed.
 
     The execution becomes `stopping`, or `stopped` at once if no operation is claimed or running. Operations
     not yet taken to run stay queued.
@@ -426,14 +411,14 @@ async def stop_queue_execution(
     "/recovery/acknowledge",
     tags=["executions"],
     response_model=QueueExecutionView,
-    responses=_edit_responses(200, "invalid_request", "not_blocked", "no_fence_evidence"),
+    responses=queue_edit_responses(200, "invalid_request", "not_blocked", "no_fence_evidence"),
     openapi_extra=mutation_headers(if_match=True),
 )
 async def acknowledge_recovery(
-    request: Request, body: RecoveryAcknowledgement, services: ServicesDep, principal: RunPrincipal
+    request: Request, body: RecoveryAcknowledgement, services: ServicesDep, principal: OperatePrincipal
 ) -> JSONResponse:
-    """Clear the dispatch block left by an attempt whose outcome could not be proven. Needs the Run role and
-    control.
+    """Clear the dispatch block left by an attempt whose outcome could not be proven. Needs the Operate role
+    and control.
 
     Succeeds only while RE Manager reports nothing running. The blocked execution becomes `stopped`, queued
     operations stay queued, and the controller reopens the worker environment if it is gone. Start a new queue

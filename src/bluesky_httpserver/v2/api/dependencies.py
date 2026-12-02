@@ -70,7 +70,7 @@ class _BearerAuthorization(SecurityBase):
             bearerFormat="JWT",
             description=(
                 "Access token from the facility identity provider. Its roles claim must grant"
-                " `QueueServer.Read`, `QueueServer.Edit`, `QueueServer.Run` or `QueueServer.Admin`."
+                " `QueueServer.Read`, `QueueServer.Propose`, `QueueServer.Operate` or `QueueServer.Admin`."
             ),
         )
         self.scheme_name = "bearer"
@@ -100,6 +100,6 @@ def require_role(role: Role) -> Callable[..., Awaitable[Principal]]:
 
 
 ReadPrincipal = Annotated[Principal, Depends(require_role(Role.READ))]
-EditPrincipal = Annotated[Principal, Depends(require_role(Role.EDIT))]
-RunPrincipal = Annotated[Principal, Depends(require_role(Role.RUN))]
+ProposePrincipal = Annotated[Principal, Depends(require_role(Role.PROPOSE))]
+OperatePrincipal = Annotated[Principal, Depends(require_role(Role.OPERATE))]
 AdminPrincipal = Annotated[Principal, Depends(require_role(Role.ADMIN))]

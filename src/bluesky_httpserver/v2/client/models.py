@@ -109,10 +109,9 @@ class Operation(_View):
     descriptor_sha256: str
     """Identifies the catalog descriptor the parameters were validated against."""
     submitted_by: str
-    """Principal that submitted it."""
+    """Person who put it in the queue, by adding it or by approving its proposal."""
     submitted_via: str
-    """Client application it was submitted through: the principal's own client, or an agent acting on its
-    behalf."""
+    """Client application it was added or approved through."""
     submitted_at: datetime
     """When it was submitted."""
     state: str
@@ -121,6 +120,52 @@ class Operation(_View):
     """When its state last changed."""
     replaced_by: str | None
     """The operation that took its place, if it was replaced."""
+    proposal_uid: str | None
+    """Proposal it was approved from; None if added directly."""
+
+
+class ProposedOperation(_View):
+    """One operation of a proposal."""
+
+    operation_id: str
+    """Which catalog operation it would run."""
+    operation_version: str
+    """Which version of that operation."""
+    parameters: dict[str, Any]
+    """Arguments it would run with."""
+    descriptor_sha256: str
+    """Identifies the catalog descriptor the parameters were validated against when proposed."""
+
+
+class Proposal(_View):
+    """Work proposed for the queue; it runs only once an operator approves it."""
+
+    proposal_uid: str
+    """Identifies the proposal for its whole life."""
+    version: int
+    """Starts at 1 and grows with each revision; revising, withdrawing and deciding name it."""
+    state: str
+    """Where it is in its lifecycle: `pending`, `withdrawn`, `rejected` or `approved`."""
+    note: str
+    """Why the work is proposed."""
+    operations: list[ProposedOperation]
+    """Operations to append to the queue if approved, first to run first."""
+    proposed_by: str
+    """Principal that proposed it."""
+    proposed_via: str
+    """Client application its current version was proposed through."""
+    created_at: datetime
+    """When it was first proposed."""
+    updated_at: datetime
+    """When it last changed."""
+    decided_by: str | None
+    """Principal that approved or rejected it; None while pending or if withdrawn."""
+    decided_via: str | None
+    """Client application it was approved or rejected through."""
+    decision_note: str | None
+    """Why it was rejected; None unless rejected."""
+    operation_uids: list[str] | None
+    """Operations its approval added to the queue, in order; None unless approved."""
 
 
 class Queue(_View):
@@ -220,6 +265,8 @@ class Event(_View):
     """The queue execution it concerns, if any."""
     attempt_uid: str | None
     """The attempt it concerns, if any."""
+    proposal_uid: str | None
+    """The proposal it concerns, if any."""
     queue_revision: int
     """Queue revision after it happened."""
     payload: dict[str, Any]

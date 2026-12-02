@@ -19,6 +19,7 @@ from .models import (
     Event,
     Operation,
     OperationCatalog,
+    Proposal,
     Queue,
     QueueExecution,
     Readiness,
@@ -181,6 +182,16 @@ class QueueServerClient:
         """Blocking `AsyncQueueServerClient.control`."""
         return self._run(self._client.control())
 
+    def proposals(
+        self, state: Literal["pending", "withdrawn", "rejected", "approved"] = "pending", limit: int = 100
+    ) -> list[Proposal]:
+        """Blocking `AsyncQueueServerClient.proposals`."""
+        return self._run(self._client.proposals(state, limit))
+
+    def proposal(self, proposal_uid: str) -> Proposal:
+        """Blocking `AsyncQueueServerClient.proposal`."""
+        return self._run(self._client.proposal(proposal_uid))
+
     def events(self, after: int = 0, limit: int = 100) -> list[Event]:
         """Blocking `AsyncQueueServerClient.events`."""
         return self._run(self._client.events(after, limit))
@@ -196,6 +207,59 @@ class QueueServerClient:
     def take_control(self, note: str, *, idempotency_key: str | None = None) -> Control:
         """Blocking `AsyncQueueServerClient.take_control`."""
         return self._run(self._client.take_control(note, idempotency_key=idempotency_key))
+
+    def propose(
+        self,
+        note: str,
+        operations: Sequence[tuple[str, str, Mapping[str, Any]]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> Proposal:
+        """Blocking `AsyncQueueServerClient.propose`."""
+        return self._run(self._client.propose(note, operations, idempotency_key=idempotency_key))
+
+    def revise_proposal(
+        self,
+        proposal_uid: str,
+        version: int,
+        note: str,
+        operations: Sequence[tuple[str, str, Mapping[str, Any]]],
+        *,
+        idempotency_key: str | None = None,
+    ) -> Proposal:
+        """Blocking `AsyncQueueServerClient.revise_proposal`."""
+        return self._run(
+            self._client.revise_proposal(proposal_uid, version, note, operations, idempotency_key=idempotency_key)
+        )
+
+    def withdraw_proposal(
+        self, proposal_uid: str, version: int, *, idempotency_key: str | None = None
+    ) -> Proposal:
+        """Blocking `AsyncQueueServerClient.withdraw_proposal`."""
+        return self._run(self._client.withdraw_proposal(proposal_uid, version, idempotency_key=idempotency_key))
+
+    def reject_proposal(
+        self, proposal_uid: str, version: int, note: str, *, idempotency_key: str | None = None
+    ) -> Proposal:
+        """Blocking `AsyncQueueServerClient.reject_proposal`."""
+        return self._run(
+            self._client.reject_proposal(proposal_uid, version, note, idempotency_key=idempotency_key)
+        )
+
+    def approve_proposal(
+        self,
+        proposal_uid: str,
+        version: int,
+        *,
+        revision: int | None = None,
+        idempotency_key: str | None = None,
+    ) -> Proposal:
+        """Blocking `AsyncQueueServerClient.approve_proposal`."""
+        return self._run(
+            self._client.approve_proposal(
+                proposal_uid, version, revision=revision, idempotency_key=idempotency_key
+            )
+        )
 
     def submit(
         self,
