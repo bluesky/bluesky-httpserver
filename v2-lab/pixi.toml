@@ -9,8 +9,6 @@
 #   pixi run controller   # the v2 API at http://127.0.0.1:8000
 # Then `pixi run demo` runs one operation, `pixi run stress` load-tests the controller (see stress.py), and
 # `pixi run token` prints an access token for calling the API by hand.
-# `pixi run ui` serves a web console at http://127.0.0.1:8080 that operates the controller and demonstrates, next to
-# v1, what v2 guarantees (see ui/server.py).
 # `state/` holds the keys, the controller's settings and its store; delete it to start over.
 #
 # compare.py runs the same scenarios against bluesky-httpserver v1 and v2. v1 needs two more services, on a second
@@ -96,7 +94,6 @@ controller = { cmd = "SSL_CERT_FILE=state/ca.pem bluesky-httpserver-v2 serve --c
 token = { cmd = "python lab.py token", depends-on = ["init"] }
 demo = { cmd = "python demo.py", depends-on = ["init"] }
 stress = { cmd = "python stress.py", depends-on = ["init"] }
-ui = { cmd = "python ui/server.py", depends-on = ["init"] }
 
 # bluesky-httpserver v1 (which also needs pandas) and compare.py, in an environment of their own so the controller's
 # stays as it is.

@@ -45,6 +45,7 @@ import tomllib
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -52,7 +53,6 @@ import lab
 import uvicorn
 import websockets
 import yaml
-from ui.server import re_manager_processes
 
 from bluesky_httpserver.v2.client import ApiError, AsyncQueueServerClient, Queue
 
@@ -930,6 +930,59 @@ async def surface(ctx: Lab) -> Result:
         " includes its usage guide and the error codes of each route."
     )
     return result
+
+
+def _ppid(pid: int) -> int:
+    stat = Path(f"/proc/{pid}/stat").read_text()
+    # The command name in parentheses may contain spaces; the parent pid is the second field after it.
+    return int(stat.rsplit(")", 1)[1].split()[1])
+
+
+def _socket_inode(path: str) -> str | None:
+    """Inode of the listening Unix socket bound at ``path``, from /proc/net/unix."""
+    for line in Path("/proc/net/unix").read_text().splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 8 and fields[7] == path:
+            return fields[6]
+    return None
+
+
+def _holds_socket(pid: int, inode: str) -> bool:
+    target = f"socket:[{inode}]"
+    try:
+        return any(os.readlink(fd) == target for fd in Path(f"/proc/{pid}/fd").iterdir())
+    except OSError:
+        return False
+
+
+def re_manager_processes(control_address: str) -> dict[str, int | None]:
+    """PIDs of the RE Manager watchdog, manager and worker bound to ``control_address``.
+
+    start-re-manager forks its processes, so they all share its command line. The manager is the one holding the
+    listening control socket, its parent is the watchdog, and the worker is the watchdog's other child. Any of
+    them may be None, e.g. the worker while no environment is open.
+    """
+    socket_path = os.path.realpath(control_address.removeprefix("ipc://"))
+    candidates: dict[int, int] = {}
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
+            if not any(arg.endswith("start-re-manager") for arg in argv):
+                continue
+            addresses = [arg.split("=", 1)[1] for arg in argv if arg.startswith("--zmq-control-addr=")]
+            if not any(os.path.realpath(a.removeprefix("ipc://")) == socket_path for a in addresses):
+                continue
+            candidates[int(entry.name)] = _ppid(int(entry.name))
+        except (OSError, ValueError):
+            continue
+    inode = _socket_inode(socket_path)
+    holders = [pid for pid in candidates if inode and _holds_socket(pid, inode)]
+    manager = next((pid for pid in holders if candidates[pid] not in holders), None)
+    watchdog = None if manager is None else candidates[manager]
+    workers = [pid for pid, ppid in candidates.items() if ppid == watchdog and pid != manager]
+    return {"watchdog": watchdog, "manager": manager, "worker": workers[0] if len(workers) == 1 else None}
 
 
 async def fail_closed(ctx: Lab) -> Result:
