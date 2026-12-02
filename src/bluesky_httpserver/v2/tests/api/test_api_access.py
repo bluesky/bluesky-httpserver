@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -31,6 +32,26 @@ async def read_queue(client: httpx.AsyncClient, token: str) -> httpx.Response:
 def error(response: httpx.Response) -> tuple[int, str, Any]:
     body = response.json()["error"]
     return response.status_code, body["code"], body["details"]
+
+
+@pytest.mark.asyncio
+async def test_whoami(client, authenticator):
+    response = await client.get("/api/v2/whoami", headers=headers("reader"))
+    assert response.status_code == 200
+    body = response.json()
+    expires_at = body.pop("expires_at")
+    assert body == {"principal": "reader", "client_id": CLIENT, "role": "QueueServer.Read"}
+    assert expires_at.endswith("Z")
+    assert datetime.fromisoformat(expires_at).timestamp() == authenticator.expires_at
+
+    agent = (await client.get("/api/v2/whoami", headers=headers("agent-for-alice"))).json()
+    assert (agent["principal"], agent["client_id"], agent["role"]) == ("alice", "agent", "QueueServer.Propose")
+
+    nobody = await client.get("/api/v2/whoami", headers=headers("nobody"))
+    assert (nobody.status_code, nobody.json()["role"]) == (200, None)
+
+    assert (await suspend(client, "principal", "bob")).status_code == 201
+    assert error(await client.get("/api/v2/whoami", headers=headers("bob")))[:2] == (403, "suspended")
 
 
 @pytest.mark.asyncio

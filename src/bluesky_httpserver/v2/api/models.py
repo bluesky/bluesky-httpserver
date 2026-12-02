@@ -14,6 +14,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
 from ..catalog import Catalog, OperationDescriptor
 from ..gateway import CatalogState, DispatchState, EnvironmentPresence, Readiness, WorkerReachability
+from ..identity import Principal
 from ..store import (
     ActorKind,
     AttemptRecord,
@@ -357,6 +358,30 @@ class SuspensionList(_Model):
 
     suspensions: list[SuspensionView]
     """The suspensions; empty when nothing is suspended."""
+
+
+class IdentityView(_Model):
+    """Who the caller is, and what its requests may do."""
+
+    principal: str
+    """Stable identifier of the caller, as recorded in events."""
+    client_id: str
+    """Client application the token was issued to."""
+    role: str | None
+    """Claim value of the role requests may use (`QueueServer.Read`, `QueueServer.Propose`, `QueueServer.Operate`
+    or `QueueServer.Admin`): the lowest of the identity's role, the token's delegated scope and the client's cap;
+    null if none."""
+    expires_at: datetime
+    """When the token expires."""
+
+    @classmethod
+    def from_principal(cls, principal: Principal) -> IdentityView:
+        return cls(
+            principal=principal.id,
+            client_id=principal.client_id,
+            role=None if principal.role is None else principal.role.claim_value,
+            expires_at=datetime.fromtimestamp(principal.expires_at, UTC),
+        )
 
 
 class QueueExecutionView(_Model):

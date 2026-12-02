@@ -38,7 +38,8 @@ scope it was issued for (`Queue.Read`, `Queue.Propose`, `Queue.Operate` or `Queu
 client application it was issued to. A token from a client application this controller does not accept is
 refused with 403 `client_not_allowed`, and one from a suspended identity or client with 403 `suspended`. Every
 change is recorded as the principal's, together with its client: `proposed_via` on proposals, `submitted_via` on
-operations, `started_via` on queue executions and `client_id` on events.
+operations, `started_via` on queue executions and `client_id` on events. `GET /api/v2/whoami` returns the caller's
+principal, client application and the role its requests may use.
 
 ## Proposing work
 
@@ -128,7 +129,10 @@ _TAGS = [
         "description": "Who may change the queue and start it; one holder at a time, until released or taken.",
     },
     {"name": "events", "description": "Everything that happens to the queue, paged or streamed."},
-    {"name": "access", "description": "Suspensions of identities and client applications."},
+    {
+        "name": "access",
+        "description": "The caller's identity, and suspensions of identities and client applications.",
+    },
     {"name": "health", "description": "Liveness and readiness; need no token."},
 ]
 

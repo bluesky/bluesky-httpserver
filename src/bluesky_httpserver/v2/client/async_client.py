@@ -25,6 +25,7 @@ from .models import (
     Attempt,
     Control,
     Event,
+    Identity,
     Operation,
     OperationCatalog,
     Proposal,
@@ -704,6 +705,17 @@ class AsyncQueueServerClient:
                 for operation_id, operation_version, parameters in operations
             ],
         }
+
+    async def whoami(self) -> Identity:
+        """Return the caller's identity, the client application its token was issued to, and the role its
+        requests may use.
+
+        Returns
+        -------
+        Identity
+        """
+        response = await self._request("GET", f"{_API}/whoami")
+        return Identity.model_validate_json(response.content)
 
     async def suspensions(self) -> list[Suspension]:
         """Return every suspended identity and client application, oldest first.

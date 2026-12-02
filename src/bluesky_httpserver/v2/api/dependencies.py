@@ -96,10 +96,14 @@ async def authenticated_principal(
     return principal
 
 
+AuthenticatedPrincipal = Annotated[Principal, Depends(authenticated_principal)]
+"""The authenticated caller, whatever role it may use."""
+
+
 def require_role(role: Role) -> Callable[..., Awaitable[Principal]]:
     """Return a dependency yielding the authenticated caller if it holds ``role`` or a higher one."""
 
-    async def dependency(principal: Annotated[Principal, Depends(authenticated_principal)]) -> Principal:
+    async def dependency(principal: AuthenticatedPrincipal) -> Principal:
         authorize(principal, role)
         return principal
 

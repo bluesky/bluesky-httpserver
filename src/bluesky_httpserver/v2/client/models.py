@@ -188,6 +188,21 @@ class Control(_View):
     """When it was claimed or taken."""
 
 
+class Identity(_View):
+    """Who the caller is, and what its requests may do."""
+
+    principal: str
+    """Stable identifier of the caller, as recorded in events."""
+    client_id: str
+    """Client application the token was issued to."""
+    role: str | None
+    """Claim value of the role requests may use (`QueueServer.Read`, `QueueServer.Propose`, `QueueServer.Operate`
+    or `QueueServer.Admin`): the lowest of the identity's role, the token's delegated scope and the client's cap;
+    None if none."""
+    expires_at: datetime
+    """When the token expires."""
+
+
 class Suspension(_View):
     """An identity or client application whose requests are refused until the suspension is lifted."""
 

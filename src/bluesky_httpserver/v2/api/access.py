@@ -1,4 +1,4 @@
-"""Routes of access: suspensions of identities and client applications."""
+"""Routes of access: the caller's identity, and suspensions of identities and client applications."""
 
 from __future__ import annotations
 
@@ -6,12 +6,18 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from ..store import StoredResponse, Transaction
-from .dependencies import AdminPrincipal, ReadPrincipal, ServicesDep
+from .dependencies import AdminPrincipal, AuthenticatedPrincipal, ReadPrincipal, ServicesDep
 from .errors import error_responses
-from .models import SuspensionLift, SuspensionList, SuspensionRequest, SuspensionView
+from .models import IdentityView, SuspensionLift, SuspensionList, SuspensionRequest, SuspensionView
 from .preconditions import IDEMPOTENCY_ERRORS, mutation_headers, require_idempotency_key, run_idempotent
 
 router = APIRouter(tags=["access"])
+
+
+@router.get("/whoami", response_model=IdentityView, responses=error_responses())
+async def whoami(principal: AuthenticatedPrincipal) -> IdentityView:
+    """The caller's identity, client application and effective role."""
+    return IdentityView.from_principal(principal)
 
 
 @router.get("/suspensions", response_model=SuspensionList, responses=error_responses())

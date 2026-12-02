@@ -17,6 +17,7 @@ from .models import (
     Attempt,
     Control,
     Event,
+    Identity,
     Operation,
     OperationCatalog,
     Proposal,
@@ -261,6 +262,10 @@ class QueueServerClient:
                 proposal_uid, version, revision=revision, idempotency_key=idempotency_key
             )
         )
+
+    def whoami(self) -> Identity:
+        """Blocking `AsyncQueueServerClient.whoami`."""
+        return self._run(self._client.whoami())
 
     def suspensions(self) -> list[Suspension]:
         """Blocking `AsyncQueueServerClient.suspensions`."""
