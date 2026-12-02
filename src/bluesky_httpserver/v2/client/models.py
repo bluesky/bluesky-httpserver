@@ -122,6 +122,8 @@ class Operation(_View):
     """The operation that took its place, if it was replaced."""
     proposal_uid: str | None
     """Proposal it was approved from; None if added directly."""
+    attempt_uid: str | None
+    """The attempt that executes it, once claimed; None while queued, or if it was cancelled or replaced."""
 
 
 class ProposedOperation(_View):

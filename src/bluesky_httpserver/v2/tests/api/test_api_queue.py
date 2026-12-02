@@ -160,3 +160,31 @@ async def test_cancel_and_reorder(client):
     )
     assert invalid.status_code == 422
     assert invalid.json()["error"]["code"] == "invalid_reorder"
+
+
+@pytest.mark.asyncio
+async def test_list_operations(client, relay, worker):
+    a, b, c = [(await submit(client, revision)).json()["operation_uid"] for revision in range(3)]
+    await client.delete(f"{OPERATIONS}/{c}", headers=headers("alice", if_match=3, key=new_key()))
+    started = await client.post(
+        "/api/v2/queue-executions", json={}, headers=headers("alice", if_match=4, key=new_key())
+    )
+    assert started.status_code == 201
+    await worker.step()
+    relay.finish_running("completed")
+    await worker.step()
+
+    listed = await client.get(f"{OPERATIONS}?state=queued&state=succeeded", headers=headers("reader"))
+    assert listed.status_code == 200
+    assert [(o["operation_uid"], o["state"]) for o in listed.json()["operations"]] == [
+        (b, "queued"),
+        (a, "succeeded"),
+    ]
+    assert listed.json()["operations"][1]["attempt_uid"] == relay.executed[0][0]["meta"]["attempt_uid"]
+    newest = await client.get(f"{OPERATIONS}?state=queued&state=succeeded&limit=1", headers=headers("reader"))
+    assert operation_uids(newest) == [b]
+    older = await client.get(OPERATIONS, params={"before": b}, headers=headers("reader"))
+    assert operation_uids(older) == [a]
+
+    unknown = await client.get(OPERATIONS, params={"before": "nope"}, headers=headers("reader"))
+    assert (unknown.status_code, unknown.json()["error"]["code"]) == (404, "not_found")

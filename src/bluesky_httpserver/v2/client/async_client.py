@@ -167,7 +167,7 @@ class AsyncQueueServerClient:
         return {"Authorization": f"Bearer {token}"}
 
     async def _request(
-        self, method: str, path: str, *, params: Mapping[str, int | str] | None = None
+        self, method: str, path: str, *, params: Mapping[str, int | str | Sequence[str]] | None = None
     ) -> httpx.Response:
         response = await self._http.request(method, path, params=params, headers=await self._auth())
         if response.is_error:
@@ -299,6 +299,49 @@ class AsyncQueueServerClient:
         """
         response = await self._request("GET", f"{_API}/operations/{quote(operation_uid, safe='')}")
         return Operation.model_validate_json(response.content)
+
+    async def operations(
+        self,
+        *,
+        states: Sequence[str] = (),
+        submitted_by: str | None = None,
+        before: str | None = None,
+        limit: int = 100,
+    ) -> list[Operation]:
+        """Return operations in any state, newest first.
+
+        A finished operation's ``attempt_uid`` names the attempt with its outcome, ``diagnostic`` and
+        ``traceback``; see `attempt`.
+
+        Parameters
+        ----------
+        states : sequence of str, optional
+            Return only operations in these states, e.g. ``["failed", "aborted"]``; every state if empty.
+        submitted_by : str, optional
+            Return only operations this principal put in the queue.
+        before : str, optional
+            Return only operations added before this one; pass the last ``operation_uid`` received to page back.
+        limit : int, optional
+            Most operations to return, at most 1000.
+
+        Returns
+        -------
+        list of Operation
+
+        Raises
+        ------
+        ApiError
+            Code ``not_found`` if ``before`` does not exist.
+        """
+        params: dict[str, int | str | Sequence[str]] = {"limit": limit}
+        if states:
+            params["state"] = list(states)
+        if submitted_by is not None:
+            params["submitted_by"] = submitted_by
+        if before is not None:
+            params["before"] = before
+        response = await self._request("GET", f"{_API}/operations", params=params)
+        return [Operation.model_validate(operation) for operation in response.json()["operations"]]
 
     async def attempt(self, attempt_uid: str) -> Attempt:
         """Return one attempt to execute an operation.

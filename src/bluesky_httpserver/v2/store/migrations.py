@@ -71,6 +71,7 @@ _MIGRATION_1 = Migration(
         """
         CREATE TABLE operations(
             operation_uid TEXT PRIMARY KEY,
+            seq INTEGER NOT NULL UNIQUE CHECK(seq >= 1),
             operation_id TEXT NOT NULL,
             operation_version TEXT NOT NULL,
             parameters_json TEXT NOT NULL,
@@ -152,6 +153,9 @@ _MIGRATION_1 = Migration(
         ON attempts(state IN ('claimed', 'running')) WHERE state IN ('claimed', 'running')
         """,
         """
+        CREATE UNIQUE INDEX attempts_one_per_operation ON attempts(operation_uid)
+        """,
+        """
         CREATE TABLE events(
             event_id INTEGER PRIMARY KEY AUTOINCREMENT,
             timestamp INTEGER NOT NULL CHECK(timestamp >= 0),
@@ -183,7 +187,7 @@ _MIGRATION_1 = Migration(
         """,
         """
         CREATE TRIGGER operations_identity_immutable
-        BEFORE UPDATE OF operation_uid, operation_id, operation_version, parameters_json,
+        BEFORE UPDATE OF operation_uid, seq, operation_id, operation_version, parameters_json,
                          descriptor_sha256, submitted_by, submitted_via, submitted_at, proposal_uid
         ON operations
         BEGIN

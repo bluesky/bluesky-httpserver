@@ -67,6 +67,9 @@ Nothing runs unless an operator approved it.
 4. `POST /api/v2/queue-executions` runs the queue in order; operations added while it runs, by approval or
    directly, run in their turn.
 5. `GET /api/v2/events`, or the server-sent event stream `GET /api/v2/events/stream`, reports progress.
+6. `GET /api/v2/operations` lists operations newest first, filtered by `state` and `submitted_by`; pass the last
+   `operation_uid` received as `before` for older ones. A finished operation's `attempt_uid` names the attempt
+   with its `diagnostic` and, for a failure, its `traceback`.
 
 ## Retries and conflicts
 

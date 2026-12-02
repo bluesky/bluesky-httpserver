@@ -291,6 +291,8 @@ class OperationRecord:
         The operation that superseded it, if replaced.
     proposal_uid : str or None
         The proposal it was approved from; None if it was added directly.
+    attempt_uid : str or None
+        The attempt that executes it, once claimed; None while queued, or if it was cancelled or replaced.
     """
 
     operation_uid: str
@@ -305,6 +307,7 @@ class OperationRecord:
     updated_at: int
     replaced_by: str | None
     proposal_uid: str | None
+    attempt_uid: str | None
 
 
 @dataclass(frozen=True)

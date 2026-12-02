@@ -189,6 +189,8 @@ class OperationView(_Model):
     """The operation that took its place, if it was replaced."""
     proposal_uid: str | None
     """Proposal it was approved from; null if added directly."""
+    attempt_uid: str | None
+    """The attempt that executes it, once claimed; null while queued, or if it was cancelled or replaced."""
 
     @classmethod
     def from_record(cls, record: OperationRecord) -> OperationView:
@@ -205,7 +207,15 @@ class OperationView(_Model):
             updated_at=utc(record.updated_at),
             replaced_by=record.replaced_by,
             proposal_uid=record.proposal_uid,
+            attempt_uid=record.attempt_uid,
         )
+
+
+class OperationList(_Model):
+    """Operations, newest first."""
+
+    operations: list[OperationView]
+    """The operations; empty when there are none."""
 
 
 class QueueView(_Model):

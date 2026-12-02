@@ -15,7 +15,7 @@ import os
 import sqlite3
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, TypeVar
 
@@ -89,6 +89,12 @@ _PROVEN_OUTCOMES = frozenset({AttemptState.SUCCEEDED, AttemptState.FAILED, Attem
 # Attempt columns recording a stop request.
 _StopColumn = Literal["safe_stop_requested_at", "stop_now_requested_at"]
 
+# Operations with the attempt that executes each, if claimed; there is at most one per operation.
+_OPERATIONS = (
+    "SELECT o.*, a.attempt_uid AS attempt_uid FROM operations o"
+    " LEFT JOIN attempts a ON a.operation_uid = o.operation_uid"
+)
+
 
 def _utc_microseconds() -> int:
     return time.time_ns() // 1_000
@@ -152,6 +158,7 @@ def _row_to_operation(row: sqlite3.Row) -> OperationRecord:
         updated_at=row["updated_at"],
         replaced_by=row["replaced_by"],
         proposal_uid=row["proposal_uid"],
+        attempt_uid=row["attempt_uid"],
     )
 
 
@@ -582,8 +589,9 @@ class ReadTransaction:
         self._require_active()
         rows = await _fetchall(
             self._conn,
-            "SELECT o.* FROM queue_entries q JOIN operations o ON o.operation_uid = q.operation_uid"
-            " ORDER BY q.position",
+            "SELECT o.*, a.attempt_uid AS attempt_uid FROM queue_entries q"
+            " JOIN operations o ON o.operation_uid = q.operation_uid"
+            " LEFT JOIN attempts a ON a.operation_uid = o.operation_uid ORDER BY q.position",
         )
         return QueueSnapshot(await self._revision(), tuple(_row_to_operation(row) for row in rows))
 
@@ -605,10 +613,60 @@ class ReadTransaction:
             ``operation_uid`` does not exist.
         """
         self._require_active()
-        row = await _fetchone(self._conn, "SELECT * FROM operations WHERE operation_uid=?", (operation_uid,))
+        row = await _fetchone(self._conn, f"{_OPERATIONS} WHERE o.operation_uid=?", (operation_uid,))
         if row is None:
             raise OperationNotFound(operation_uid)
         return _row_to_operation(row)
+
+    async def operations(
+        self,
+        *,
+        states: Collection[OperationState] = (),
+        submitted_by: str | None = None,
+        before: str | None = None,
+        limit: int = 100,
+    ) -> list[OperationRecord]:
+        """Return operations in any state, newest first.
+
+        Parameters
+        ----------
+        states : collection of OperationState, optional
+            Return only operations in these states; every state if empty.
+        submitted_by : str, optional
+            Return only operations this principal put in the queue.
+        before : str, optional
+            Return only operations added before this one, to page back from the last one returned.
+        limit : int, optional
+            Most operations to return.
+
+        Returns
+        -------
+        list of OperationRecord
+            In the order they were added, newest first.
+
+        Raises
+        ------
+        OperationNotFound
+            ``before`` does not exist.
+        """
+        self._require_active()
+        conditions: list[str] = []
+        params: list[Any] = []
+        if states:
+            conditions.append(f"o.state IN ({', '.join('?' for _ in states)})")
+            params.extend(state.value for state in states)
+        if submitted_by is not None:
+            conditions.append("o.submitted_by = ?")
+            params.append(submitted_by)
+        if before is not None:
+            row = await _fetchone(self._conn, "SELECT seq FROM operations WHERE operation_uid=?", (before,))
+            if row is None:
+                raise OperationNotFound(before)
+            conditions.append("o.seq < ?")
+            params.append(row["seq"])
+        where = f" WHERE {' AND '.join(conditions)}" if conditions else ""
+        rows = await _fetchall(self._conn, f"{_OPERATIONS}{where} ORDER BY o.seq DESC LIMIT ?", (*params, limit))
+        return [_row_to_operation(row) for row in rows]
 
     async def control(self) -> ControlRecord | None:
         """Return who holds control.
@@ -2311,10 +2369,12 @@ class Transaction(ReadTransaction):
     ) -> OperationRecord:
         operation_uid = str(uuid.uuid4())
         parameters_json = _dumps(dict(parameters))
+        # ``seq`` orders operations by insertion; it is never reused.
         await self._conn.execute(
-            "INSERT INTO operations(operation_uid, operation_id, operation_version, parameters_json,"
+            "INSERT INTO operations(operation_uid, seq, operation_id, operation_version, parameters_json,"
             " descriptor_sha256, submitted_by, submitted_via, submitted_at, state, updated_at, replaced_by,"
-            " proposal_uid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)",
+            " proposal_uid) VALUES (?, (SELECT COALESCE(MAX(seq), 0) + 1 FROM operations), ?, ?, ?, ?, ?, ?, ?,"
+            " ?, ?, NULL, ?)",
             (
                 operation_uid,
                 operation_id,
@@ -2343,6 +2403,7 @@ class Transaction(ReadTransaction):
             updated_at=self._now,
             replaced_by=None,
             proposal_uid=proposal_uid,
+            attempt_uid=None,
         )
 
     async def _append_event(

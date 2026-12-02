@@ -168,6 +168,19 @@ class QueueServerClient:
         """Blocking `AsyncQueueServerClient.operation`."""
         return self._run(self._client.operation(operation_uid))
 
+    def operations(
+        self,
+        *,
+        states: Sequence[str] = (),
+        submitted_by: str | None = None,
+        before: str | None = None,
+        limit: int = 100,
+    ) -> list[Operation]:
+        """Blocking `AsyncQueueServerClient.operations`."""
+        return self._run(
+            self._client.operations(states=states, submitted_by=submitted_by, before=before, limit=limit)
+        )
+
     def attempt(self, attempt_uid: str) -> Attempt:
         """Blocking `AsyncQueueServerClient.attempt`."""
         return self._run(self._client.attempt(attempt_uid))

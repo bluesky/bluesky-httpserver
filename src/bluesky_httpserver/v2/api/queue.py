@@ -10,19 +10,28 @@ Likewise, recovery's fence check runs after any replay.
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from typing import TypeVar
+from typing import Annotated, TypeVar
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from ..store import AttemptRecord, QueueExecutionRecord, ReadTransaction, Store, StoredResponse, Transaction
+from ..store import (
+    AttemptRecord,
+    OperationState,
+    QueueExecutionRecord,
+    ReadTransaction,
+    Store,
+    StoredResponse,
+    Transaction,
+)
 from .dependencies import OperatePrincipal, ReadPrincipal, ServicesDep
 from .errors import error_responses, queue_etag
 from .models import (
     ActiveExecutionView,
     AttemptView,
     CatalogView,
+    OperationList,
     OperationSubmission,
     OperationView,
     QueueExecutionStart,
@@ -109,6 +118,38 @@ async def reorder_queue(
         return _stored(200, QueueView.from_snapshot(snapshot), snapshot.revision)
 
     return await run_idempotent(request, services, principal, key=key, body=body, revision=revision, action=action)
+
+
+@router.get(
+    "/operations",
+    tags=["queue"],
+    response_model=OperationList,
+    responses=error_responses("invalid_request", "not_found"),
+)
+async def list_operations(
+    services: ServicesDep,
+    principal: ReadPrincipal,
+    state: Annotated[
+        list[OperationState] | None, Query(description="Only operations in these states; repeat for several.")
+    ] = None,
+    submitted_by: Annotated[
+        str | None, Query(description="Only operations put in the queue by this principal.")
+    ] = None,
+    before: Annotated[
+        str | None,
+        Query(
+            description="Only operations added before this `operation_uid`; pass the last one received to page"
+            " back."
+        ),
+    ] = None,
+    limit: Annotated[int, Query(ge=1, le=1000, description="Most operations to return.")] = 100,
+) -> OperationList:
+    """Operations in any state, newest first; a finished one's `attempt_uid` names the attempt with its outcome,
+    `diagnostic` and `traceback`."""
+    records = await services.store.read(
+        lambda tx: tx.operations(states=state or (), submitted_by=submitted_by, before=before, limit=limit)
+    )
+    return OperationList(operations=[OperationView.from_record(record) for record in records])
 
 
 @router.get(
