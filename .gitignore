@@ -91,3 +91,6 @@ target/
 .pixi/*
 !.pixi/config.toml
 pixi.lock
+
+# Plan discussions stay local and are never committed
+/V2_*.md
