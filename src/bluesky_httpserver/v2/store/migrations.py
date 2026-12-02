@@ -122,7 +122,8 @@ _MIGRATION_1 = Migration(
             started_by TEXT NOT NULL,
             started_via TEXT NOT NULL,
             started_at INTEGER NOT NULL CHECK(started_at >= 0),
-            updated_at INTEGER NOT NULL CHECK(updated_at >= 0)
+            updated_at INTEGER NOT NULL CHECK(updated_at >= 0),
+            keep_open INTEGER NOT NULL CHECK(keep_open IN (0, 1))
         )
         """,
         """

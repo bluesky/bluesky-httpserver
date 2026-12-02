@@ -239,6 +239,8 @@ class QueueExecution(_View):
     """When it started."""
     updated_at: datetime
     """When its state last changed."""
+    keep_open: bool
+    """Keeps running when the queue empties, until stopped."""
 
 
 class Attempt(_View):

@@ -159,6 +159,8 @@ class QueueExecutionStart(_RequestBody):
 
     policy: FailurePolicy = FailurePolicy.STOP_ON_FAILURE
     """Whether a failed operation stops the queue."""
+    keep_open: bool = False
+    """Keep running when the queue empties, running operations added later as they arrive, until stopped."""
 
 
 class ProposalSubmission(_RequestBody):
@@ -440,6 +442,8 @@ class QueueExecutionView(_Model):
     """When it started."""
     updated_at: datetime
     """When its state last changed."""
+    keep_open: bool
+    """Keeps running when the queue empties, until stopped."""
 
     @classmethod
     def from_record(cls, record: QueueExecutionRecord) -> QueueExecutionView:
@@ -451,6 +455,7 @@ class QueueExecutionView(_Model):
             started_via=record.started_via,
             started_at=utc(record.started_at),
             updated_at=utc(record.updated_at),
+            keep_open=record.keep_open,
         )
 
 

@@ -31,6 +31,7 @@ from .errors import (
     ExecutionActive,
     ExecutionNotFound,
     ExecutionNotRunning,
+    ExecutionNotStopping,
     IdempotencyConflict,
     InvalidAttemptTransition,
     InvalidPosition,
@@ -210,6 +211,7 @@ def _row_to_execution(row: sqlite3.Row) -> QueueExecutionRecord:
         started_via=row["started_via"],
         started_at=row["started_at"],
         updated_at=row["updated_at"],
+        keep_open=bool(row["keep_open"]),
     )
 
 
@@ -1795,6 +1797,7 @@ class Transaction(ReadTransaction):
         client_id: str,
         expected_revision: int,
         policy: FailurePolicy = FailurePolicy.STOP_ON_FAILURE,
+        keep_open: bool = False,
     ) -> tuple[QueueExecutionRecord, int]:
         """Start running the queue.
 
@@ -1812,6 +1815,9 @@ class Transaction(ReadTransaction):
             Queue revision the start is based on, so that the queue admitted is the queue the client saw.
         policy : FailurePolicy, optional
             What a failed operation does to the execution.
+        keep_open : bool, optional
+            Keep running when the queue empties, running operations submitted later, until stopped; the queue may
+            then be empty at the start.
 
         Returns
         -------
@@ -1831,7 +1837,7 @@ class Transaction(ReadTransaction):
         DispatchBlocked
             An execution is blocked until recovery is acknowledged.
         QueueEmpty
-            No operation is queued.
+            No operation is queued and ``keep_open`` is false.
         """
         self._require_active()
         await self._require_control(principal)
@@ -1843,12 +1849,12 @@ class Transaction(ReadTransaction):
         if active is not None:
             raise ExecutionActive(active.queue_execution_uid)
         queued = await self._queued_uids()
-        if not queued:
+        if not queued and not keep_open:
             raise QueueEmpty()
         queue_execution_uid = str(uuid.uuid4())
         await self._conn.execute(
             "INSERT INTO queue_executions(queue_execution_uid, state, policy, started_by, started_via, started_at,"
-            " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            " updated_at, keep_open) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 queue_execution_uid,
                 QueueExecutionState.RUNNING.value,
@@ -1857,6 +1863,7 @@ class Transaction(ReadTransaction):
                 client_id,
                 self._now,
                 self._now,
+                int(keep_open),
             ),
         )
         revision = await self._bump_revision()
@@ -1865,7 +1872,7 @@ class Transaction(ReadTransaction):
             principal,
             EventType.QUEUE_EXECUTION_STARTED,
             revision,
-            {"policy": policy.value, "operation_uids": queued},
+            {"policy": policy.value, "operation_uids": queued, "keep_open": keep_open},
             client_id=client_id,
             queue_execution_uid=queue_execution_uid,
         )
@@ -1926,6 +1933,65 @@ class Transaction(ReadTransaction):
             queue_execution_uid=queue_execution_uid,
         )
         await self._end_execution_if_done(ActorKind.PRINCIPAL, principal, revision, client_id=client_id)
+        return await self.queue_execution(queue_execution_uid), revision
+
+    async def cancel_stop_queue_execution(
+        self, *, principal: str, client_id: str, expected_revision: int, queue_execution_uid: str
+    ) -> tuple[QueueExecutionRecord, int]:
+        """Cancel a pending stop of a queue execution; it runs on.
+
+        Needs control, as starting does: it lets more work run. A stop, abort or halt requested on the live
+        attempt still stops the execution when that attempt ends.
+
+        Parameters
+        ----------
+        principal : str
+            Principal cancelling the stop.
+        client_id : str
+            Client application the principal acts through.
+        expected_revision : int
+            Queue revision the cancellation is based on.
+        queue_execution_uid : str
+            Stopping execution.
+
+        Returns
+        -------
+        record : QueueExecutionRecord
+            The execution, ``running`` again.
+        revision : int
+            The new queue revision.
+
+        Raises
+        ------
+        ControlRequired
+            ``principal`` does not hold control.
+        StaleRevision
+            ``expected_revision`` is not the current revision.
+        ExecutionNotFound
+            ``queue_execution_uid`` does not exist.
+        ExecutionNotStopping
+            ``queue_execution_uid`` is not stopping.
+        """
+        self._require_active()
+        await self._require_control(principal)
+        await self._check_revision(expected_revision)
+        execution = await self.queue_execution(queue_execution_uid)
+        if execution.state is not QueueExecutionState.STOPPING:
+            raise ExecutionNotStopping(queue_execution_uid, execution.state)
+        await self._conn.execute(
+            "UPDATE queue_executions SET state=?, updated_at=? WHERE queue_execution_uid=?",
+            (QueueExecutionState.RUNNING.value, self._now, queue_execution_uid),
+        )
+        revision = await self._bump_revision()
+        await self._append_event(
+            ActorKind.PRINCIPAL,
+            principal,
+            EventType.QUEUE_EXECUTION_STOP_CANCELLED,
+            revision,
+            {},
+            client_id=client_id,
+            queue_execution_uid=queue_execution_uid,
+        )
         return await self.queue_execution(queue_execution_uid), revision
 
     async def claim_next(self) -> tuple[AttemptRecord, OperationRecord, int] | None:
@@ -2032,8 +2098,8 @@ class Transaction(ReadTransaction):
         """Record how a claimed or running attempt ended, and end or block its execution accordingly.
 
         The execution stops after an aborted attempt, after an attempt a principal asked to stop (safe stop or
-        stop now) whatever its outcome, and after a failed one under `FailurePolicy.STOP_ON_FAILURE`; it
-        completes when nothing is left to claim. An ``unknown`` outcome blocks the execution under either
+        stop now) whatever its outcome, and after a failed one under `FailurePolicy.STOP_ON_FAILURE`; unless kept
+        open, it completes when nothing is left to claim. An ``unknown`` outcome blocks the execution under either
         policy, until `acknowledge_recovery`.
 
         Parameters
@@ -2461,13 +2527,14 @@ class Transaction(ReadTransaction):
         stop: bool = False,
     ) -> None:
         # Ends the active execution once nothing is claimed or running: stopped if asked to stop, completed if
-        # nothing is left to claim. Runs inside a change that has already bumped the revision.
+        # nothing is left to claim, unless it is kept open. Runs inside a change that has already bumped the
+        # revision.
         execution = await self.active_execution()
         if execution is None or await self._has_live_attempt():
             return
         if stop or execution.state is QueueExecutionState.STOPPING:
             state, event_type = QueueExecutionState.STOPPED, EventType.QUEUE_EXECUTION_STOPPED
-        elif await self._queue_is_empty():
+        elif not execution.keep_open and await self._queue_is_empty():
             state, event_type = QueueExecutionState.COMPLETED, EventType.QUEUE_EXECUTION_COMPLETED
         else:
             return

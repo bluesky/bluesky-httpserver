@@ -225,12 +225,17 @@ async def start(
     revision: int,
     policy: FailurePolicy = FailurePolicy.STOP_ON_FAILURE,
     *,
+    keep_open: bool = False,
     principal: str = "alice",
     client_id: str = CLIENT,
 ) -> tuple[QueueExecutionRecord, int]:
     return await store.write(
         lambda tx: tx.start_queue_execution(
-            principal=principal, client_id=client_id, expected_revision=revision, policy=policy
+            principal=principal,
+            client_id=client_id,
+            expected_revision=revision,
+            policy=policy,
+            keep_open=keep_open,
         )
     )
 

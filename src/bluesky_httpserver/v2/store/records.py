@@ -97,6 +97,8 @@ class EventType(StrEnum):
         The queue started running.
     QUEUE_EXECUTION_STOP_REQUESTED
         The queue was asked to stop after the current operation.
+    QUEUE_EXECUTION_STOP_CANCELLED
+        A pending stop of the queue execution was cancelled; it runs on.
     QUEUE_EXECUTION_COMPLETED
         The queue finished; no admitted operation is left to run.
     QUEUE_EXECUTION_STOPPED
@@ -141,6 +143,7 @@ class EventType(StrEnum):
     OPERATION_STOP_NOW_REQUESTED = "operation.stop_now_requested"
     QUEUE_EXECUTION_STARTED = "queue_execution.started"
     QUEUE_EXECUTION_STOP_REQUESTED = "queue_execution.stop_requested"
+    QUEUE_EXECUTION_STOP_CANCELLED = "queue_execution.stop_cancelled"
     QUEUE_EXECUTION_COMPLETED = "queue_execution.completed"
     QUEUE_EXECUTION_STOPPED = "queue_execution.stopped"
     QUEUE_EXECUTION_BLOCKED = "queue_execution.blocked"
@@ -165,12 +168,12 @@ class QueueExecutionState(StrEnum):
     RUNNING
         Running admitted operations, one at a time.
     STOPPING
-        Will stop once the current operation finishes.
+        Will stop once the current operation finishes, unless the stop is cancelled.
     BLOCKED
         An attempt's outcome could not be proven; nothing is claimed until an operator acknowledges recovery,
         which stops the execution.
     COMPLETED
-        Finished; no admitted operation is left to run.
+        Finished; no admitted operation is left to run. An execution kept open never completes.
     STOPPED
         Ended early, by a stop request, a failure under ``stop_on_failure``, an abort or a recovery
         acknowledgement; remaining work stays queued.
@@ -464,6 +467,8 @@ class QueueExecutionRecord:
         When it started.
     updated_at : int
         When its state last changed.
+    keep_open : bool
+        Keeps running when the queue empties, until stopped.
     """
 
     queue_execution_uid: str
@@ -473,6 +478,7 @@ class QueueExecutionRecord:
     started_via: str
     started_at: int
     updated_at: int
+    keep_open: bool
 
 
 @dataclass(frozen=True)

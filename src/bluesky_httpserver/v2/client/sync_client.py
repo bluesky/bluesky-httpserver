@@ -388,11 +388,16 @@ class QueueServerClient:
         self,
         policy: Literal["stop_on_failure", "continue_on_failure"] = "stop_on_failure",
         *,
+        keep_open: bool = False,
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> QueueExecution:
         """Blocking `AsyncQueueServerClient.start_execution`."""
-        return self._run(self._client.start_execution(policy, revision=revision, idempotency_key=idempotency_key))
+        return self._run(
+            self._client.start_execution(
+                policy, keep_open=keep_open, revision=revision, idempotency_key=idempotency_key
+            )
+        )
 
     def stop_after_current(
         self, queue_execution_uid: str, *, revision: int | None = None, idempotency_key: str | None = None
@@ -402,6 +407,14 @@ class QueueServerClient:
             self._client.stop_after_current(
                 queue_execution_uid, revision=revision, idempotency_key=idempotency_key
             )
+        )
+
+    def cancel_stop(
+        self, queue_execution_uid: str, *, revision: int | None = None, idempotency_key: str | None = None
+    ) -> QueueExecution:
+        """Blocking `AsyncQueueServerClient.cancel_stop`."""
+        return self._run(
+            self._client.cancel_stop(queue_execution_uid, revision=revision, idempotency_key=idempotency_key)
         )
 
     def safe_stop(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:

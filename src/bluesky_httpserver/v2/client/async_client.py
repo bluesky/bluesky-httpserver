@@ -1161,6 +1161,7 @@ class AsyncQueueServerClient:
         self,
         policy: Literal["stop_on_failure", "continue_on_failure"] = "stop_on_failure",
         *,
+        keep_open: bool = False,
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> QueueExecution:
@@ -1174,6 +1175,9 @@ class AsyncQueueServerClient:
         ----------
         policy : {"stop_on_failure", "continue_on_failure"}, optional
             Whether a failed operation stops the execution.
+        keep_open : bool, optional
+            Keep running when the queue empties, running operations added later as they arrive, until stopped;
+            the queue may then be empty at the start.
         revision : int, optional
             Queue revision the start is based on; defaults to `revision`.
         idempotency_key : str, optional
@@ -1193,7 +1197,7 @@ class AsyncQueueServerClient:
         response = await self._mutate(
             "POST",
             f"{_API}/queue-executions",
-            json={"policy": policy},
+            json={"policy": policy, "keep_open": keep_open},
             revision=self._if_match(revision),
             idempotency_key=idempotency_key,
         )
@@ -1231,6 +1235,42 @@ class AsyncQueueServerClient:
         response = await self._mutate(
             "POST",
             f"{_API}/queue-executions/{quote(queue_execution_uid, safe='')}/stop",
+            revision=self._if_match(revision),
+            idempotency_key=idempotency_key,
+        )
+        return QueueExecution.model_validate_json(response.content)
+
+    async def cancel_stop(
+        self, queue_execution_uid: str, *, revision: int | None = None, idempotency_key: str | None = None
+    ) -> QueueExecution:
+        """Cancel a pending stop of a queue execution; it runs on. Needs the Operate role and control.
+
+        A stop, abort or halt requested on its live attempt still stops it when that attempt ends.
+
+        Parameters
+        ----------
+        queue_execution_uid : str
+            The stopping queue execution.
+        revision : int, optional
+            Queue revision the cancellation is based on; defaults to `revision`.
+        idempotency_key : str, optional
+            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
+
+        Returns
+        -------
+        QueueExecution
+            The execution, ``running`` again.
+
+        Raises
+        ------
+        StaleRevision
+            The queue changed after ``revision``; nothing was changed.
+        ApiError
+            Code ``execution_not_stopping`` if the execution is not stopping.
+        """
+        response = await self._mutate(
+            "POST",
+            f"{_API}/queue-executions/{quote(queue_execution_uid, safe='')}/stop/cancel",
             revision=self._if_match(revision),
             idempotency_key=idempotency_key,
         )

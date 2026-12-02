@@ -503,14 +503,19 @@ async def start_queue_execution(
 
     The execution also runs operations submitted after it started, and does not need control once started.
     It ends when no queued operation is left, when it is stopped, or when an operation fails under
-    `stop_on_failure`. Send `{}` for the default policy.
+    `stop_on_failure`; with `keep_open` it keeps running when the queue empties, and may start on an empty one.
+    Send `{}` for the defaults.
     """
     key = require_idempotency_key(request)
     revision = expected_revision(request)
 
     async def action(tx: Transaction) -> StoredResponse:
         record, new_revision = await tx.start_queue_execution(
-            principal=principal.id, client_id=principal.client_id, expected_revision=revision, policy=body.policy
+            principal=principal.id,
+            client_id=principal.client_id,
+            expected_revision=revision,
+            policy=body.policy,
+            keep_open=body.keep_open,
         )
         return _stored(201, QueueExecutionView.from_record(record), new_revision)
 
@@ -540,6 +545,35 @@ async def stop_queue_execution(
 
     async def action(tx: Transaction) -> StoredResponse:
         record, new_revision = await tx.stop_queue_execution(
+            principal=principal.id,
+            client_id=principal.client_id,
+            expected_revision=revision,
+            queue_execution_uid=queue_execution_uid,
+        )
+        return _stored(200, QueueExecutionView.from_record(record), new_revision)
+
+    return await run_idempotent(request, services, principal, key=key, body=None, revision=revision, action=action)
+
+
+@router.post(
+    "/queue-executions/{queue_execution_uid}/stop/cancel",
+    tags=["executions"],
+    response_model=QueueExecutionView,
+    responses=queue_edit_responses(200, "invalid_request", "not_found", "execution_not_stopping"),
+    openapi_extra=mutation_headers(if_match=True),
+)
+async def cancel_stop_queue_execution(
+    queue_execution_uid: str, request: Request, services: ServicesDep, principal: OperatePrincipal
+) -> JSONResponse:
+    """Cancel a pending stop of a queue execution; it runs on. Needs the Operate role and control.
+
+    A stop, abort or halt requested on its live attempt still stops it when that attempt ends.
+    """
+    key = require_idempotency_key(request)
+    revision = expected_revision(request)
+
+    async def action(tx: Transaction) -> StoredResponse:
+        record, new_revision = await tx.cancel_stop_queue_execution(
             principal=principal.id,
             client_id=principal.client_id,
             expected_revision=revision,

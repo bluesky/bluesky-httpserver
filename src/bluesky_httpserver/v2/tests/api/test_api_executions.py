@@ -140,3 +140,27 @@ async def test_failed_attempt_shows_its_traceback(client, relay, worker):
         await client.get(f"/api/v2/attempts/{item['meta']['attempt_uid']}", headers=headers("reader"))
     ).json()
     assert (failed["state"], failed["diagnostic"], failed["traceback"]) == ("failed", "boom", traceback)
+
+
+@pytest.mark.asyncio
+async def test_an_open_execution_and_a_cancelled_stop(client, worker):
+    started = await client.post(
+        EXECUTIONS, json={"keep_open": True}, headers=headers("alice", if_match=0, key=new_key())
+    )
+    assert (started.status_code, started.json()["keep_open"], started.json()["state"]) == (201, True, "running")
+    x = started.json()["queue_execution_uid"]
+    await submit(client, 1)
+    await worker.step()  # claims and runs it: revisions 3 and 4
+    assert (await stop(client, x, 4)).json()["state"] == "stopping"
+
+    cancel = f"{EXECUTIONS}/{x}/stop/cancel"
+    refused = await client.post(cancel, headers=headers("carol", if_match=5, key=new_key()))
+    assert (refused.status_code, refused.json()["error"]["code"]) == (403, "control_required")
+    cancelled = await client.post(cancel, headers=headers("alice", if_match=5, key=new_key()))
+    assert (cancelled.status_code, cancelled.json()["state"], cancelled.headers["ETag"]) == (
+        200,
+        "running",
+        '"qrev-6"',
+    )
+    again = await client.post(cancel, headers=headers("alice", if_match=6, key=new_key()))
+    assert (again.status_code, again.json()["error"]["code"]) == (409, "execution_not_stopping")

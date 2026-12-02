@@ -33,6 +33,7 @@ from ..store import (
     ExecutionActive,
     ExecutionNotFound,
     ExecutionNotRunning,
+    ExecutionNotStopping,
     IdempotencyConflict,
     InvalidPosition,
     InvalidReorder,
@@ -137,6 +138,9 @@ ERRORS: dict[str, ErrorCode] = {
     "queue_empty": ErrorCode(409, "No operation is queued, so there is nothing to run."),
     "execution_active": ErrorCode(409, "A queue execution is already running or stopping."),
     "execution_not_running": ErrorCode(409, "The queue execution is not running."),
+    "execution_not_stopping": ErrorCode(
+        409, "The queue execution is not stopping, so there is no stop to cancel."
+    ),
     "dispatch_blocked": ErrorCode(
         409,
         "An attempt's outcome could not be proven, so nothing runs until recovery is acknowledged with"
@@ -233,6 +237,7 @@ _CODES: dict[type[Exception], str] = {
     InvalidPosition: "invalid_position",
     ExecutionActive: "execution_active",
     ExecutionNotRunning: "execution_not_running",
+    ExecutionNotStopping: "execution_not_stopping",
     DispatchBlocked: "dispatch_blocked",
     QueueEmpty: "queue_empty",
     UnknownOperation: "unknown_operation",

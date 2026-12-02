@@ -68,7 +68,7 @@ Nothing runs unless an operator approved it.
    on `POST /api/v2/operations` inserts them instead of appending. `POST /api/v2/operations/cancel` cancels
    several, and `POST /api/v2/queue/clear` cancels every queued operation.
 4. `POST /api/v2/queue-executions` runs the queue in order; operations added while it runs, by approval or
-   directly, run in their turn.
+   directly, run in their turn. With `keep_open: true` it keeps running when the queue empties, until stopped.
 5. `GET /api/v2/events`, or the server-sent event stream `GET /api/v2/events/stream`, reports progress.
 6. `GET /api/v2/operations` lists operations newest first, filtered by `state` and `submitted_by`; pass the last
    `operation_uid` received as `before` for older ones. A finished operation's `attempt_uid` names the attempt
@@ -100,7 +100,8 @@ started. `GET /api/v2/active-execution` names the running queue execution and it
 - After either, the queue execution stops once the operation ends, whatever its outcome. Neither can be
   undone: no route pauses an operation to resume it later.
 - `POST /api/v2/queue-executions/{queue_execution_uid}/stop` lets the current operation finish and then stops
-  the queue execution; it takes `If-Match`.
+  the queue execution; it takes `If-Match`. `POST /api/v2/queue-executions/{queue_execution_uid}/stop/cancel`
+  (Operate role, with control) cancels a pending stop.
 - If the controller cannot prove how an operation ended, for example because RE Manager stopped answering,
   the operation becomes `unknown` and nothing more runs: starting a queue execution is refused with 409
   `dispatch_blocked`. Once RE Manager reports nothing running, `POST /api/v2/recovery/acknowledge` (Operate

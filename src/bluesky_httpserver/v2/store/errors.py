@@ -120,6 +120,13 @@ class ExecutionNotRunning(StoreError):
         super().__init__(f"queue execution {queue_execution_uid} is {state.value}, not running")
 
 
+class ExecutionNotStopping(StoreError):
+    def __init__(self, queue_execution_uid: str, state: QueueExecutionState):
+        self.queue_execution_uid = queue_execution_uid
+        self.state = state
+        super().__init__(f"queue execution {queue_execution_uid} is {state.value}, not stopping")
+
+
 class AttemptNotFound(StoreError):
     def __init__(self, attempt_uid: str):
         self.attempt_uid = attempt_uid
