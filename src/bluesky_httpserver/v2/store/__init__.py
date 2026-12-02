@@ -3,6 +3,8 @@
 from .errors import (
     AttemptNotFound,
     AttemptNotLive,
+    ControlHeld,
+    ControlRequired,
     DispatchBlocked,
     ExecutionActive,
     ExecutionNotFound,
@@ -10,8 +12,6 @@ from .errors import (
     IdempotencyConflict,
     InvalidAttemptTransition,
     InvalidReorder,
-    LeaseHeld,
-    LeaseRequired,
     MigrationRequired,
     NotAStore,
     NotBlocked,
@@ -28,12 +28,12 @@ from .records import (
     ActorKind,
     AttemptRecord,
     AttemptState,
+    ControlRecord,
     EventRecord,
     EventType,
     FailurePolicy,
     IdempotencyScope,
     IdempotentResult,
-    LeaseRecord,
     OperationRecord,
     OperationState,
     QueueExecutionRecord,
@@ -41,7 +41,7 @@ from .records import (
     QueueSnapshot,
     StoredResponse,
 )
-from .store import LEASE_TTL_MAX_SECONDS, LEASE_TTL_MIN_SECONDS, ReadTransaction, Store, Transaction
+from .store import ReadTransaction, Store, Transaction
 
 __all__ = [
     "ActorKind",
@@ -49,6 +49,9 @@ __all__ = [
     "AttemptNotLive",
     "AttemptRecord",
     "AttemptState",
+    "ControlHeld",
+    "ControlRecord",
+    "ControlRequired",
     "DispatchBlocked",
     "EventRecord",
     "EventType",
@@ -61,11 +64,6 @@ __all__ = [
     "IdempotentResult",
     "InvalidAttemptTransition",
     "InvalidReorder",
-    "LEASE_TTL_MAX_SECONDS",
-    "LEASE_TTL_MIN_SECONDS",
-    "LeaseHeld",
-    "LeaseRecord",
-    "LeaseRequired",
     "MigrationRequired",
     "NotAStore",
     "NotBlocked",

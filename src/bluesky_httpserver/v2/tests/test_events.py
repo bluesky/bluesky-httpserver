@@ -6,14 +6,14 @@ import pytest
 
 from bluesky_httpserver.v2.store import EventType, StaleRevision, Store
 
-from .conftest import CLIENT, acquire, claimed, mark_running, start, submit
+from .conftest import CLIENT, claim_control, claimed, mark_running, start, submit
 
 
 @pytest.mark.asyncio
 async def test_queue_and_events_survive_reopen(db_path, clock):
     store = await Store.open(db_path, clock=clock)
     try:
-        await acquire(store)
+        await claim_control(store)
         a, revision = await submit(store, 0)
         b, revision = await submit(store, revision)
         c, revision = await store.write(
@@ -44,8 +44,8 @@ async def test_queue_and_events_survive_reopen(db_path, clock):
         )
         execution, _ = await start(store, reordered.revision)
         attempt, _ = await mark_running(store, (await claimed(store))[0].attempt_uid)
-        lease = await store.read(lambda tx: tx.lease())
-        assert lease is not None
+        control = await store.read(lambda tx: tx.control())
+        assert control is not None
         execution = await store.read(lambda tx: tx.queue_execution(execution.queue_execution_uid))
         snapshot = await store.read(lambda tx: tx.queue())
         events = await store.events_after(0)
@@ -53,7 +53,7 @@ async def test_queue_and_events_survive_reopen(db_path, clock):
         await store.close()
 
     assert {event.event_type for event in events} == {
-        EventType.LEASE_ACQUIRED,
+        EventType.CONTROL_CLAIMED,
         EventType.OPERATION_SUBMITTED,
         EventType.OPERATION_REPLACED,
         EventType.OPERATION_CANCELLED,
@@ -69,7 +69,7 @@ async def test_queue_and_events_survive_reopen(db_path, clock):
     try:
         assert await reopened.read(lambda tx: tx.queue()) == snapshot
         assert await reopened.events_after(0) == events
-        assert await reopened.read(lambda tx: tx.lease()) == lease
+        assert await reopened.read(lambda tx: tx.control()) == control
         assert await reopened.read(lambda tx: tx.queue_execution(execution.queue_execution_uid)) == execution
         assert await reopened.read(lambda tx: tx.attempt(attempt.attempt_uid)) == attempt
         page = await reopened.events_after(after=2, limit=1)
@@ -83,7 +83,7 @@ async def test_queue_and_events_survive_reopen(db_path, clock):
 async def test_events_are_append_only(db_path):
     store = await Store.open(db_path)
     try:
-        await acquire(store)
+        await claim_control(store)
         await submit(store, 0)
     finally:
         await store.close()

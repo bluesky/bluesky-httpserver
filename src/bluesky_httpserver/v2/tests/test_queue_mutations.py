@@ -27,7 +27,7 @@ async def test_concurrent_writers_with_same_revision(store):
     assert (second.expected, second.current) == (0, 1)
     assert len((await store.read(lambda tx: tx.queue())).pending) == 1
     assert [e.event_type for e in await store.events_after(0)] == [
-        EventType.LEASE_ACQUIRED,
+        EventType.CONTROL_CLAIMED,
         EventType.OPERATION_SUBMITTED,
     ]
 
@@ -131,5 +131,5 @@ async def test_every_mutation_bumps_revision_once(store):
 
     mutations = 6
     assert revision == (await store.read(lambda tx: tx.queue())).revision == mutations
-    events = [e for e in await store.events_after(0) if e.event_type is not EventType.LEASE_ACQUIRED]
+    events = [e for e in await store.events_after(0) if e.event_type is not EventType.CONTROL_CLAIMED]
     assert {event.queue_revision for event in events} == set(range(1, mutations + 1))

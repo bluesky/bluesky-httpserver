@@ -2,7 +2,7 @@
 
     pixi run stress [--operations 40] [--editors 4] [--readers 8] [--streams 4] [--kinds change_energy,count]
 
-Needs the whole lab up and nobody else using it: it holds the control lease as "stress" and starts queue
+Needs the whole lab up and nobody else using it: it holds control as "stress" and starts queue
 executions until every operation it queued has ended. It reorders the queue only while the queue holds nothing but
 its own operations, and cancels or replaces only its own.
 
@@ -10,14 +10,14 @@ While the queue runs, it
 - edits the queue from several clients at once (submit, replace, cancel, reorder), so edits race each other and the
   scheduler and are retried on stale revisions;
 - sends bursts of the same submission with one idempotency key, which must queue one operation;
-- reads the queue, events, operations, catalog, lease and readiness as fast as the controller answers;
+- reads the queue, events, operations, catalog, control and readiness as fast as the controller answers;
 - follows the event stream from several clients;
-- checks that a principal without the lease, and one with only the Read role, are refused.
+- checks that a principal without control, and one with only the Read role, are refused.
 
 Then it checks what the controller promises, prints request latencies, and exits 1 if any check failed: every
 operation it queued ended succeeded, cancelled or replaced, was submitted once, and if it ran, ran once (claimed,
 running, succeeded); each event stream delivered exactly the event log, in order; the queue revision in the log
-never went backwards; the lease was never lost.
+never went backwards; control was never taken.
 """
 
 from __future__ import annotations
@@ -242,7 +242,7 @@ async def reader(run: Run, client: AsyncQueueServerClient, done: asyncio.Event) 
         "events": lambda: client.events(after=run.start_cursor + run.rng.randrange(200), limit=100),
         "operation": lambda: client.operation(run.rng.choice(tuple(run.created))),
         "catalog": client.catalog,
-        "lease": client.lease,
+        "control": client.control,
         "readiness": client.readiness,
     }
     while not done.is_set() and run.stopped is None:
@@ -265,10 +265,10 @@ async def _read_then_submit(
 async def outsiders(
     run: Run, intruder: AsyncQueueServerClient, viewer: AsyncQueueServerClient, done: asyncio.Event
 ) -> None:
-    """While the lease is held, a principal without it and one with only the Read role must be refused."""
+    """While control is held, a principal without it and one with only the Read role must be refused."""
     attempts: list[tuple[str, Callable[[str, dict[str, Any]], Awaitable[object]], str]] = [
-        ("take the lease while it is held", lambda _, __: intruder.acquire_lease(60), "lease_held"),
-        ("submit without the lease", lambda o, p: _read_then_submit(intruder, o, p), "lease_required"),
+        ("claim control while it is held", lambda _, __: intruder.claim_control(), "control_held"),
+        ("submit without control", lambda o, p: _read_then_submit(intruder, o, p), "control_required"),
         ("submit with only the Read role", lambda o, p: _read_then_submit(viewer, o, p), "insufficient_role"),
     ]
     while not done.is_set() and run.stopped is None:
@@ -427,7 +427,7 @@ async def stress(args: argparse.Namespace) -> bool:
         states: dict[str, str] = {}
         background: list[asyncio.Task[None]] = []
         try:
-            async with lead.hold_lease(ttl_seconds=30) as holder:
+            async with lead.hold_control():
                 await check_idempotency(run, lead)
                 background = [
                     asyncio.create_task(keep_running(run, lead, done)),
@@ -440,12 +440,13 @@ async def stress(args: argparse.Namespace) -> bool:
                 states = await drain(run, lead, args.drain_timeout)
                 done.set()
                 await asyncio.gather(*background)
-                if holder.lost is not None:
-                    run.failures.append(f"the control lease was lost: {holder.lost}")
+                control = await lead.control()
+                if control is None or control.holder != "stress":
+                    run.failures.append("control was taken during the run")
         except ApiError as error:
-            if error.code != "lease_held":
+            if error.code != "control_held":
                 raise
-            print(f"someone else holds the control lease: {error.details}")
+            print(f"someone else holds control: {error.details}")
             return False
         finally:
             done.set()

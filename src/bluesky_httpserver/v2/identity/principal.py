@@ -15,11 +15,11 @@ class Role(IntEnum):
     READ
         Read the queue, operations, executions, attempts and events.
     EDIT
-        Hold the control lease and edit the queue.
+        Claim control and edit the queue.
     RUN
-        Start and stop queue executions.
+        Take control from its holder, and start and stop queue executions.
     ADMIN
-        Take the control lease from its holder.
+        Everything Run allows.
     """
 
     READ = 1
@@ -40,7 +40,7 @@ class Principal:
     Attributes
     ----------
     id : str
-        Stable identifier of the caller; recorded as lease holder, submitter and event actor. The lease is the
+        Stable identifier of the caller; recorded as holder of control, submitter and event actor; control is the
         caller's, whichever client it acts through.
     client_id : str
         Client application the caller acts through: its own client, or an agent acting on its behalf. Recorded

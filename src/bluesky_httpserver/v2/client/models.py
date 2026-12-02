@@ -132,17 +132,15 @@ class Queue(_View):
     """Queued operations, first to run first."""
 
 
-class Lease(_View):
-    """Control of the instrument, held by one principal and shared by every client acting as it."""
+class Control(_View):
+    """Who may change the queue and start it; held until released or taken, never expires."""
 
-    lease_uid: str
-    """Identifies this grant of control."""
+    control_uid: str
+    """Identifies this grant; name it when releasing to release only control you claimed."""
     holder: str
-    """Principal in control."""
+    """Principal in control; all of its sessions share it."""
     acquired_at: datetime
-    """When control was taken."""
-    expires_at: datetime
-    """When control lapses unless renewed."""
+    """When it was claimed or taken."""
 
 
 class QueueExecution(_View):

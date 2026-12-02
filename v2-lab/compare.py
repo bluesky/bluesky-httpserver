@@ -3,7 +3,7 @@
     pixi run compare [--scenarios edits,retries,audit,sync,validation,surface] [--kill-worker] [--json out.json]
 
 Needs both stacks up and idle (see pixi.toml): v2 (manager, issuer, controller) and v1 (v1-manager, v1-server),
-both queues empty and nobody holding v2's control lease. compare.py opens v1's worker environment if it is closed;
+both queues empty and nobody holding control of v2. compare.py opens v1's worker environment if it is closed;
 v2's controller opens its own. Both run the same plans from profile/10-operations.py, which carries v1's parameter
 annotations as well as v2's catalog, so each validates as well as it can.
 
@@ -247,7 +247,7 @@ class Lab:
 
 
 async def v2_clear(client: AsyncQueueServerClient) -> None:
-    """Cancel every queued operation; ``client`` holds the lease."""
+    """Cancel every queued operation; ``client`` holds control."""
     for operation in (await client.queue()).operations:
         await client.cancel(operation.operation_uid)
 
@@ -274,9 +274,8 @@ async def prepare(ctx: Lab) -> None:
         if time.monotonic() > deadline:
             raise SystemExit(f"v2 is not ready: {readiness}")
         await asyncio.sleep(1)
-    if (await v2.queue()).operations or (lease := await v2.lease()) is not None:
-        raise SystemExit("v2 is not empty and free: its queue holds operations or someone holds the control lease")
-    del lease
+    if (await v2.queue()).operations or await v2.control() is not None:
+        raise SystemExit("v2 is not empty and free: its queue holds operations or someone holds control")
 
 
 # --- A proxy that loses replies ---
@@ -400,7 +399,7 @@ async def edits(ctx: Lab) -> Result:
         return await client.edit_queue(decide, attempts=editors + 1)
 
     v2_left = []
-    async with lead.hold_lease(ttl_seconds=60):
+    async with lead.hold_control():
         for _ in range(trials):
             await lead.queue()
             mine = [
@@ -448,7 +447,7 @@ async def retries(ctx: Lab) -> Result:
         lab.CONTROLLER_URL, lambda method, path: method == "POST" and path == "/api/v2/operations"
     )
     lead = await ctx.v2("alice")
-    async with lead.hold_lease(ttl_seconds=60), serving(v2_proxy) as url:
+    async with lead.hold_control(), serving(v2_proxy) as url:
         client = await ctx.v2("alice", url)
         for _ in range(n):
             await client.queue()
@@ -499,15 +498,15 @@ async def audit(ctx: Lab) -> Result:
 
     alice2, bob2 = await ctx.v2("alice"), await ctx.v2("bob")
     cursor = (await v2_events(alice2, 0))[-1].event_id
-    async with alice2.hold_lease(ttl_seconds=60):
+    async with alice2.hold_control():
         await alice2.queue()
         a2 = (await alice2.submit(V2_OPERATIONS["energy"], "1", ctx.energy())).operation_uid
-    async with bob2.hold_lease(ttl_seconds=60):
+    async with bob2.hold_control():
         await bob2.queue()
         b2 = (await bob2.submit(V2_OPERATIONS["energy"], "1", ctx.energy())).operation_uid
         await bob2.reorder([b2, a2])
         await bob2.replace(a2, V2_OPERATIONS["energy"], "1", ctx.energy())
-    async with alice2.hold_lease(ttl_seconds=60):
+    async with alice2.hold_control():
         await alice2.queue()
         await alice2.cancel(b2)
         c2 = (await alice2.submit(V2_OPERATIONS["energy"], "1", ctx.energy())).operation_uid
@@ -720,7 +719,7 @@ async def sync(ctx: Lab) -> Result:
         await lead.queue()
         await lead.cancel(uid)
 
-    async with lead.hold_lease(ttl_seconds=60):
+    async with lead.hold_control():
         await run(
             "v2",
             lambda w: watch_v2(token, cursor, w),
@@ -780,7 +779,7 @@ async def validation(ctx: Lab) -> Result:
     lead = await ctx.v2("alice")
     rows: list[dict[str, Any]] = []
     accepted_v1: list[str] = []
-    async with lead.hold_lease(ttl_seconds=60):
+    async with lead.hold_control():
         raw = httpx.AsyncClient(
             base_url=lab.CONTROLLER_URL, headers={"Authorization": f"Bearer {ctx.v2_token('alice')}"}, timeout=30
         )
@@ -1035,7 +1034,7 @@ async def fail_closed(ctx: Lab) -> Result:
 
     # v2
     v2 = await ctx.v2("alice")
-    async with v2.hold_lease(ttl_seconds=60):
+    async with v2.hold_control():
         await v2.queue()
         q1 = (await v2.submit(V2_OPERATIONS["count"], "1", count_kwargs)).operation_uid
         q2 = (await v2.submit(V2_OPERATIONS["energy"], "1", ctx.energy())).operation_uid

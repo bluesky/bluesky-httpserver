@@ -54,7 +54,7 @@ async def test_submit(client):
         ("alice", '"qrev-0"', {**SUBMISSION, "submitted_by": "eve"}, 422, "invalid_request", None),
         ("alice", None, SUBMISSION, 428, "precondition_required", None),
         ("alice", "*", SUBMISSION, 400, "invalid_if_match", None),
-        ("bob", '"qrev-0"', SUBMISSION, 403, "lease_required", None),
+        ("bob", '"qrev-0"', SUBMISSION, 403, "control_required", None),
         ("reader", '"qrev-0"', SUBMISSION, 403, "insufficient_role", None),
     ],
 )
@@ -159,11 +159,3 @@ async def test_cancel_and_reorder(client):
     )
     assert invalid.status_code == 422
     assert invalid.json()["error"]["code"] == "invalid_reorder"
-
-
-@pytest.mark.asyncio
-async def test_expired_lease(client, clock):
-    clock.advance(3601)
-    response = await submit(client, 0)
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "lease_required"

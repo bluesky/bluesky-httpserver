@@ -13,8 +13,8 @@ from bluesky_httpserver.v2.settings import Settings
 from bluesky_httpserver.v2.store import (
     AttemptRecord,
     AttemptState,
+    ControlRecord,
     FailurePolicy,
-    LeaseRecord,
     OperationRecord,
     QueueExecutionRecord,
     QueueSnapshot,
@@ -64,7 +64,7 @@ def db_path(tmp_path: Path) -> Path:
 async def store(db_path: Path, clock: FakeClock) -> AsyncIterator[Store]:
     s = await Store.open(db_path, clock=clock)
     try:
-        await acquire(s)
+        await claim_control(s)
         yield s
     finally:
         await s.close()
@@ -112,12 +112,8 @@ def server_settings(store_path: Path, **gateway: float) -> Settings:
 CLIENT = "cli"
 
 
-async def acquire(
-    store: Store, principal: str = "alice", ttl_seconds: int = 3600, *, client_id: str = CLIENT
-) -> LeaseRecord:
-    return await store.write(
-        lambda tx: tx.acquire_lease(principal=principal, client_id=client_id, ttl_seconds=ttl_seconds)
-    )
+async def claim_control(store: Store, principal: str = "alice", *, client_id: str = CLIENT) -> ControlRecord:
+    return (await store.write(lambda tx: tx.claim_control(principal=principal, client_id=client_id)))[0]
 
 
 async def submit(

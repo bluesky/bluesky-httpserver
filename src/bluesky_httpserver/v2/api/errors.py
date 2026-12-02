@@ -20,14 +20,14 @@ from ..identity import AuthenticationFailed, IdentityProviderUnavailable, Insuff
 from ..store import (
     AttemptNotFound,
     AttemptNotLive,
+    ControlHeld,
+    ControlRequired,
     DispatchBlocked,
     ExecutionActive,
     ExecutionNotFound,
     ExecutionNotRunning,
     IdempotencyConflict,
     InvalidReorder,
-    LeaseHeld,
-    LeaseRequired,
     NotBlocked,
     OperationNotFound,
     OperationNotPending,
@@ -71,13 +71,14 @@ ERRORS: dict[str, ErrorCode] = {
     ),
     "invalid_if_match": ErrorCode(400, 'The `If-Match` header is not exactly one entity tag `"qrev-N"`.'),
     "invalid_last_event_id": ErrorCode(400, "The `Last-Event-ID` header is not a non-negative integer."),
-    "lease_required": ErrorCode(
+    "control_required": ErrorCode(
         403,
-        "The caller does not hold the control lease, or not the grant it named; take it with"
-        " `POST /api/v2/control-lease`.",
+        "The caller does not hold control, or not the grant it named; claim it with `POST /api/v2/control/claim`.",
     ),
-    "lease_held": ErrorCode(
-        409, "Someone holds the control lease, the caller included; `details` gives `holder` and `expires_at`."
+    "control_held": ErrorCode(
+        409,
+        "Someone else holds control; `details` gives `holder` and `acquired_at`. An operator can take it with"
+        " `POST /api/v2/control/take` and a note.",
     ),
     "stale_revision": ErrorCode(
         412,
@@ -174,7 +175,7 @@ def error_response(
 # Errors whose response needs nothing beyond code and message; keyed by exact type.
 _CODES: dict[type[Exception], str] = {
     IdentityProviderUnavailable: "identity_provider_unavailable",
-    LeaseRequired: "lease_required",
+    ControlRequired: "control_required",
     IdempotencyConflict: "idempotency_conflict",
     OperationNotFound: "not_found",
     ExecutionNotFound: "not_found",
@@ -215,9 +216,9 @@ async def _insufficient_role(request: Request, exc: InsufficientRole) -> JSONRes
     )
 
 
-async def _lease_held(request: Request, exc: LeaseHeld) -> JSONResponse:
-    details = {"holder": exc.holder, "expires_at": utc(exc.expires_at)}
-    return error_response(request, "lease_held", str(exc), details=details)
+async def _control_held(request: Request, exc: ControlHeld) -> JSONResponse:
+    details = {"holder": exc.holder, "acquired_at": utc(exc.acquired_at)}
+    return error_response(request, "control_held", str(exc), details=details)
 
 
 async def _stale_revision(request: Request, exc: StaleRevision) -> JSONResponse:
@@ -263,7 +264,7 @@ def install_error_handlers(app: FastAPI) -> None:
         app.exception_handler(exc_class)(_plain)
     app.exception_handler(AuthenticationFailed)(_authentication_failed)
     app.exception_handler(InsufficientRole)(_insufficient_role)
-    app.exception_handler(LeaseHeld)(_lease_held)
+    app.exception_handler(ControlHeld)(_control_held)
     app.exception_handler(StaleRevision)(_stale_revision)
     app.exception_handler(InvalidParameters)(_invalid_parameters)
     app.exception_handler(ApiError)(_api_error)

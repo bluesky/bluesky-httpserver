@@ -1,8 +1,8 @@
 """Durable SQLite store of the v2 controller.
 
-Every successful change is one SQLite transaction holding the domain change and its events. Every change
-except a lease change also bumps ``queue_revision`` exactly once and stamps its events with the new revision.
-A rejected change writes nothing.
+Every successful change is one SQLite transaction holding the domain change and its events. Every change of the
+queue, its operations, executions or attempts bumps ``queue_revision`` exactly once and stamps its events with the
+new revision. Changes of control stamp theirs with the current revision. A rejected change writes nothing.
 """
 
 from __future__ import annotations
@@ -22,6 +22,8 @@ import aiosqlite
 from .errors import (
     AttemptNotFound,
     AttemptNotLive,
+    ControlHeld,
+    ControlRequired,
     DispatchBlocked,
     ExecutionActive,
     ExecutionNotFound,
@@ -29,8 +31,6 @@ from .errors import (
     IdempotencyConflict,
     InvalidAttemptTransition,
     InvalidReorder,
-    LeaseHeld,
-    LeaseRequired,
     MigrationRequired,
     NotBlocked,
     OperationNotFound,
@@ -45,12 +45,12 @@ from .records import (
     ActorKind,
     AttemptRecord,
     AttemptState,
+    ControlRecord,
     EventRecord,
     EventType,
     FailurePolicy,
     IdempotencyScope,
     IdempotentResult,
-    LeaseRecord,
     OperationRecord,
     OperationState,
     QueueExecutionRecord,
@@ -60,11 +60,6 @@ from .records import (
 )
 
 T = TypeVar("T")
-
-LEASE_TTL_MIN_SECONDS = 5
-"""Shortest control lease a principal can take or renew, in seconds."""
-LEASE_TTL_MAX_SECONDS = 3600
-"""Longest control lease a principal can take or renew, in seconds; bounds how long others are locked out."""
 
 # Terminal attempt states and the event recording each.
 _TERMINAL_ATTEMPT_EVENTS: Mapping[AttemptState, EventType] = {
@@ -145,12 +140,11 @@ def _row_to_operation(row: sqlite3.Row) -> OperationRecord:
     )
 
 
-def _row_to_lease(row: sqlite3.Row) -> LeaseRecord:
-    return LeaseRecord(
-        lease_uid=row["lease_uid"],
+def _row_to_control(row: sqlite3.Row) -> ControlRecord:
+    return ControlRecord(
+        control_uid=row["control_uid"],
         holder=row["holder"],
         acquired_at=row["acquired_at"],
-        expires_at=row["expires_at"],
     )
 
 
@@ -523,8 +517,7 @@ class Store:
 class ReadTransaction:
     """Reads inside one `Store.read` or `Store.write` call; valid only until the call returns.
 
-    Time stands still during the call: lease expiry is judged, and every timestamp is written, at the
-    instant the call started.
+    Time stands still during the call: every timestamp is written at the instant the call started.
     """
 
     def __init__(self, conn: aiosqlite.Connection, now: int):
@@ -570,18 +563,17 @@ class ReadTransaction:
             raise OperationNotFound(operation_uid)
         return _row_to_operation(row)
 
-    async def lease(self) -> LeaseRecord | None:
-        """Return the control lease unless it has expired.
+    async def control(self) -> ControlRecord | None:
+        """Return who holds control.
 
         Returns
         -------
-        LeaseRecord or None
-            The lease, or None if nobody holds control.
+        ControlRecord or None
+            The grant of control, or None if nobody holds it.
         """
         self._require_active()
-        # An expired row is left in place and treated as absent; the next grant replaces it.
-        row = await _fetchone(self._conn, "SELECT * FROM control_lease WHERE expires_at > ?", (self._now,))
-        return None if row is None else _row_to_lease(row)
+        row = await _fetchone(self._conn, "SELECT * FROM control")
+        return None if row is None else _row_to_control(row)
 
     async def queue_execution(self, queue_execution_uid: str) -> QueueExecutionRecord:
         """Return one queue execution in any state.
@@ -690,8 +682,8 @@ class ReadTransaction:
 class Transaction(ReadTransaction):
     """Queue edits and reads inside one `Store.write` call.
 
-    Each edit checks the caller's lease, then ``expected_revision``, then its preconditions, then writes,
-    bumps the queue revision exactly once and appends events stamped with the new revision.
+    Each edit checks that the caller holds control, then ``expected_revision``, then its preconditions, then
+    writes, bumps the queue revision exactly once and appends events stamped with the new revision.
     """
 
     def __init__(self, conn: aiosqlite.Connection, now: int):
@@ -737,13 +729,13 @@ class Transaction(ReadTransaction):
 
         Raises
         ------
-        LeaseRequired
-            ``principal`` does not hold the control lease.
+        ControlRequired
+            ``principal`` does not hold control.
         StaleRevision
             ``expected_revision`` is not the current revision.
         """
         self._require_active()
-        await self._require_lease(principal)
+        await self._require_control(principal)
         await self._check_revision(expected_revision)
         record = await self._insert_operation(
             principal, client_id, operation_id, operation_version, parameters, descriptor_sha256
@@ -804,8 +796,8 @@ class Transaction(ReadTransaction):
 
         Raises
         ------
-        LeaseRequired
-            ``principal`` does not hold the control lease.
+        ControlRequired
+            ``principal`` does not hold control.
         StaleRevision
             ``expected_revision`` is not the current revision.
         OperationNotFound
@@ -814,7 +806,7 @@ class Transaction(ReadTransaction):
             ``operation_uid`` is not queued.
         """
         self._require_active()
-        await self._require_lease(principal)
+        await self._require_control(principal)
         await self._check_revision(expected_revision)
         old = await self._pending_operation(operation_uid)
         # A queued operation always has a queue entry.
@@ -881,8 +873,8 @@ class Transaction(ReadTransaction):
 
         Raises
         ------
-        LeaseRequired
-            ``principal`` does not hold the control lease.
+        ControlRequired
+            ``principal`` does not hold control.
         StaleRevision
             ``expected_revision`` is not the current revision.
         OperationNotFound
@@ -891,7 +883,7 @@ class Transaction(ReadTransaction):
             ``operation_uid`` is not queued.
         """
         self._require_active()
-        await self._require_lease(principal)
+        await self._require_control(principal)
         await self._check_revision(expected_revision)
         await self._pending_operation(operation_uid)
         await self._conn.execute("DELETE FROM queue_entries WHERE operation_uid=?", (operation_uid,))
@@ -933,15 +925,15 @@ class Transaction(ReadTransaction):
 
         Raises
         ------
-        LeaseRequired
-            ``principal`` does not hold the control lease.
+        ControlRequired
+            ``principal`` does not hold control.
         StaleRevision
             ``expected_revision`` is not the current revision.
         InvalidReorder
             ``operation_uids`` omits, repeats or adds an operation.
         """
         self._require_active()
-        await self._require_lease(principal)
+        await self._require_control(principal)
         await self._check_revision(expected_revision)
         current = await self._queued_uids()
         if len(operation_uids) != len(current) or set(operation_uids) != set(current):
@@ -962,127 +954,82 @@ class Transaction(ReadTransaction):
         )
         return await self.queue()
 
-    async def acquire_lease(self, *, principal: str, client_id: str, ttl_seconds: int) -> LeaseRecord:
-        """Take control of the instrument if nobody holds it.
+    async def claim_control(self, *, principal: str, client_id: str) -> tuple[ControlRecord, bool]:
+        """Take control if nobody holds it.
 
         Parameters
         ----------
         principal : str
-            Principal taking control; the lease is its own, whichever client acts as it.
+            Principal claiming control; control is its own, whichever client acts as it.
         client_id : str
             Client application the principal acts through; recorded in the event only.
-        ttl_seconds : int
-            Seconds until control lapses unless renewed, from `LEASE_TTL_MIN_SECONDS` to
-            `LEASE_TTL_MAX_SECONDS`.
 
         Returns
         -------
-        LeaseRecord
-            The new lease.
+        record : ControlRecord
+            The grant ``principal`` holds.
+        claimed : bool
+            True if this call granted it; False if ``principal`` already held it and nothing was written.
 
         Raises
         ------
-        ValueError
-            ``ttl_seconds`` is out of bounds.
-        LeaseHeld
-            Someone holds the lease, ``principal`` included; a holder renews instead.
+        ControlHeld
+            Another principal holds control.
         """
         self._require_active()
-        expires_at = self._lease_expiry(ttl_seconds)
-        current = await self.lease()
+        current = await self.control()
         if current is not None:
-            raise LeaseHeld(current.holder, current.expires_at)
-        record = await self._grant_lease(principal, expires_at)
+            if current.holder != principal:
+                raise ControlHeld(current.holder, current.acquired_at)
+            return current, False
+        record = await self._grant_control(principal)
         await self._append_event(
             ActorKind.PRINCIPAL,
             principal,
-            EventType.LEASE_ACQUIRED,
+            EventType.CONTROL_CLAIMED,
             await self._revision(),
-            {"lease_uid": record.lease_uid, "expires_at": expires_at},
+            {"control_uid": record.control_uid},
             client_id=client_id,
         )
-        return record
+        return record, True
 
-    async def renew_lease(self, *, principal: str, client_id: str, ttl_seconds: int) -> LeaseRecord:
-        """Extend the caller's control to at least ``ttl_seconds`` from now; a renewal never shortens it.
-
-        Every client acting as ``principal`` shares its lease, so a client renewing briefly must not cut short a
-        longer renewal by another.
+    async def release_control(self, *, principal: str, client_id: str, control_uid: str | None = None) -> None:
+        """Give up the caller's control, for every client acting as it.
 
         Parameters
         ----------
         principal : str
-            Principal holding the lease.
+            Principal holding control.
         client_id : str
             Client application the principal acts through; recorded in the event only.
-        ttl_seconds : int
-            Seconds until control lapses at the earliest, as for `acquire_lease`.
-
-        Returns
-        -------
-        LeaseRecord
-            The same lease with its new expiry.
+        control_uid : str, optional
+            Release only this grant, so a client ends only control it claimed: if ``principal`` holds another
+            grant, e.g. one it took back after someone else took control, nothing is released.
 
         Raises
         ------
-        ValueError
-            ``ttl_seconds`` is out of bounds.
-        LeaseRequired
-            ``principal`` does not hold the control lease.
+        ControlRequired
+            ``principal`` does not hold control, or holds another grant than ``control_uid``.
         """
         self._require_active()
-        expires_at = self._lease_expiry(ttl_seconds)
-        lease = await self._require_lease(principal)
-        expires_at = max(expires_at, lease.expires_at)
-        await self._conn.execute("UPDATE control_lease SET expires_at=? WHERE singleton=1", (expires_at,))
+        control = await self._require_control(principal)
+        if control_uid is not None and control.control_uid != control_uid:
+            raise ControlRequired(principal, control_uid)
+        await self._conn.execute("DELETE FROM control")
         await self._append_event(
             ActorKind.PRINCIPAL,
             principal,
-            EventType.LEASE_RENEWED,
+            EventType.CONTROL_RELEASED,
             await self._revision(),
-            {"lease_uid": lease.lease_uid, "expires_at": expires_at},
-            client_id=client_id,
-        )
-        return LeaseRecord(lease.lease_uid, lease.holder, lease.acquired_at, expires_at)
-
-    async def release_lease(self, *, principal: str, client_id: str, lease_uid: str | None = None) -> None:
-        """Give up the caller's control of the instrument, for every client acting as it.
-
-        Parameters
-        ----------
-        principal : str
-            Principal holding the lease.
-        client_id : str
-            Client application the principal acts through; recorded in the event only.
-        lease_uid : str, optional
-            Release only this grant, so a client ends only control it took: if ``principal`` holds another grant,
-            e.g. one taken through another client after this one lapsed, nothing is released.
-
-        Raises
-        ------
-        LeaseRequired
-            ``principal`` does not hold the control lease, or holds another grant than ``lease_uid``.
-        """
-        self._require_active()
-        lease = await self._require_lease(principal)
-        if lease_uid is not None and lease.lease_uid != lease_uid:
-            raise LeaseRequired(principal, lease_uid)
-        await self._conn.execute("DELETE FROM control_lease")
-        await self._append_event(
-            ActorKind.PRINCIPAL,
-            principal,
-            EventType.LEASE_RELEASED,
-            await self._revision(),
-            {"lease_uid": lease.lease_uid},
+            {"control_uid": control.control_uid},
             client_id=client_id,
         )
 
-    async def override_lease(
-        self, *, principal: str, client_id: str, reason: str, ttl_seconds: int
-    ) -> LeaseRecord:
-        """Take control of the instrument, displacing any holder.
+    async def take_control(self, *, principal: str, client_id: str, note: str) -> ControlRecord:
+        """Take control, from its holder if anyone holds it.
 
-        Whether ``principal`` may override is for the caller to decide.
+        Whether ``principal`` may take control is for the caller to decide. Taking control ``principal`` already
+        holds changes nothing.
 
         Parameters
         ----------
@@ -1090,37 +1037,35 @@ class Transaction(ReadTransaction):
             Principal taking control.
         client_id : str
             Client application the principal acts through; recorded in the event only.
-        reason : str
-            Why control was taken, recorded in the event.
-        ttl_seconds : int
-            Seconds until control lapses unless renewed, as for `acquire_lease`.
+        note : str
+            Why control is taken, recorded in the event.
 
         Returns
         -------
-        LeaseRecord
-            The new lease.
+        ControlRecord
+            The grant ``principal`` holds.
 
         Raises
         ------
         ValueError
-            ``reason`` is blank or ``ttl_seconds`` is out of bounds.
+            ``note`` is blank.
         """
         self._require_active()
-        if not reason.strip():
-            raise ValueError("override reason must not be blank")
-        expires_at = self._lease_expiry(ttl_seconds)
-        previous = await self.lease()
-        record = await self._grant_lease(principal, expires_at)
+        if not note.strip():
+            raise ValueError("note must not be blank")
+        previous = await self.control()
+        if previous is not None and previous.holder == principal:
+            return previous
+        record = await self._grant_control(principal)
         await self._append_event(
             ActorKind.PRINCIPAL,
             principal,
-            EventType.LEASE_OVERRIDDEN,
+            EventType.CONTROL_TAKEN,
             await self._revision(),
             {
-                "lease_uid": record.lease_uid,
-                "expires_at": expires_at,
-                "previous_holder": previous.holder if previous else None,
-                "reason": reason,
+                "control_uid": record.control_uid,
+                "previous_holder": None if previous is None else previous.holder,
+                "note": note,
             },
             client_id=client_id,
         )
@@ -1138,7 +1083,7 @@ class Transaction(ReadTransaction):
 
         The queued operations, and any submitted while the execution is running, are admitted to it:
         `claim_next` hands them to the scheduler one at a time, in queue order, whether or not anyone
-        still holds the lease.
+        still holds control.
 
         Parameters
         ----------
@@ -1160,8 +1105,8 @@ class Transaction(ReadTransaction):
 
         Raises
         ------
-        LeaseRequired
-            ``principal`` does not hold the control lease.
+        ControlRequired
+            ``principal`` does not hold control.
         StaleRevision
             ``expected_revision`` is not the current revision.
         ExecutionActive
@@ -1172,7 +1117,7 @@ class Transaction(ReadTransaction):
             No operation is queued.
         """
         self._require_active()
-        await self._require_lease(principal)
+        await self._require_control(principal)
         await self._check_revision(expected_revision)
         blocked = await self.blocked_execution()
         if blocked is not None:
@@ -1214,8 +1159,8 @@ class Transaction(ReadTransaction):
     ) -> tuple[QueueExecutionRecord, int]:
         """Stop a running queue execution once its current operation finishes.
 
-        With no operation claimed or running, the execution stops at once. Needs no lease: a stop only reduces
-        what runs.
+        With no operation claimed or running, the execution stops at once. Needs no control: a stop only
+        reduces what runs.
 
         Parameters
         ----------
@@ -1269,7 +1214,7 @@ class Transaction(ReadTransaction):
     async def claim_next(self) -> tuple[AttemptRecord, OperationRecord, int] | None:
         """Take the operation at the head of the queue for the running execution to execute.
 
-        Needs no lease: the execution authorizes the scheduler. At most one attempt is claimed or
+        Needs no control: the execution authorizes the scheduler. At most one attempt is claimed or
         running at a time.
 
         Returns
@@ -1512,7 +1457,7 @@ class Transaction(ReadTransaction):
     ) -> tuple[AttemptRecord, int]:
         """Ask for a live attempt to be paused at its next checkpoint and aborted.
 
-        Takes no revision and needs no lease, so a stop never fails because the queue changed or because
+        Takes no revision and needs no control, so a stop never fails because the queue changed or because
         another principal holds control. Asking again changes nothing. The attempt's queue execution stops
         once the attempt ends, whatever its outcome.
 
@@ -1550,7 +1495,7 @@ class Transaction(ReadTransaction):
 
         Unlike `request_safe_stop`, the pause interrupts whatever the plan is doing, such as a move or a wait,
         instead of waiting for its next checkpoint; it also escalates a safe stop already requested. Takes no
-        revision and needs no lease, so a stop never fails because the queue changed or because another
+        revision and needs no control, so a stop never fails because the queue changed or because another
         principal holds control. Asking again changes nothing. The attempt's queue execution stops once the
         attempt ends, whatever its outcome.
 
@@ -1644,8 +1589,8 @@ class Transaction(ReadTransaction):
         ------
         ValueError
             ``note`` is blank.
-        LeaseRequired
-            ``principal`` does not hold the control lease.
+        ControlRequired
+            ``principal`` does not hold control.
         StaleRevision
             ``expected_revision`` is not the current revision.
         NotBlocked
@@ -1656,7 +1601,7 @@ class Transaction(ReadTransaction):
         self._require_active()
         if not note.strip():
             raise ValueError("recovery note must not be blank")
-        await self._require_lease(principal)
+        await self._require_control(principal)
         await self._check_revision(expected_revision)
         blocked = await self.blocked_execution()
         if blocked is None:
@@ -1693,29 +1638,19 @@ class Transaction(ReadTransaction):
         if current != expected:
             raise StaleRevision(expected, current)
 
-    async def _require_lease(self, principal: str) -> LeaseRecord:
-        # The lease is the principal's: every client acting as it may use it, whichever client acquired it.
-        lease = await self.lease()
-        if lease is None or lease.holder != principal:
-            raise LeaseRequired(principal)
-        return lease
+    async def _require_control(self, principal: str) -> ControlRecord:
+        # Control is the principal's: every client acting as it may use it, whichever client claimed it.
+        control = await self.control()
+        if control is None or control.holder != principal:
+            raise ControlRequired(principal)
+        return control
 
-    def _lease_expiry(self, ttl_seconds: int) -> int:
-        # Owned here, not by callers: an unbounded lease would lock every other principal out.
-        if not LEASE_TTL_MIN_SECONDS <= ttl_seconds <= LEASE_TTL_MAX_SECONDS:
-            raise ValueError(
-                f"lease TTL must be between {LEASE_TTL_MIN_SECONDS} and {LEASE_TTL_MAX_SECONDS} seconds,"
-                f" not {ttl_seconds}"
-            )
-        return self._now + ttl_seconds * 1_000_000
-
-    async def _grant_lease(self, principal: str, expires_at: int) -> LeaseRecord:
-        record = LeaseRecord(str(uuid.uuid4()), principal, self._now, expires_at)
-        await self._conn.execute("DELETE FROM control_lease")
+    async def _grant_control(self, principal: str) -> ControlRecord:
+        record = ControlRecord(str(uuid.uuid4()), principal, self._now)
+        await self._conn.execute("DELETE FROM control")
         await self._conn.execute(
-            "INSERT INTO control_lease(singleton, lease_uid, holder, acquired_at, expires_at)"
-            " VALUES (1, ?, ?, ?, ?)",
-            (record.lease_uid, record.holder, record.acquired_at, record.expires_at),
+            "INSERT INTO control(singleton, control_uid, holder, acquired_at) VALUES (1, ?, ?, ?)",
+            (record.control_uid, record.holder, record.acquired_at),
         )
         return record
 

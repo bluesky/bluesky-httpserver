@@ -135,7 +135,7 @@ async def test_stop_request(store, clock, method, field, event_type):
     attempt, _, _ = await claimed(store)
     uid = attempt.attempt_uid
 
-    # Alice holds the lease; a stop needs none, so bob may ask.
+    # Alice holds control; a stop needs none, so bob may ask.
     def request(principal: str = "bob"):
         return store.write(lambda tx: getattr(tx, method)(principal=principal, client_id=CLIENT, attempt_uid=uid))
 

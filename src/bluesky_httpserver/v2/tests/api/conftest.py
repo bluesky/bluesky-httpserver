@@ -25,7 +25,7 @@ class FakeAuthenticator:
     """Accepts each name in `ROLES` as a token for that principal, acting through `CLIENT`, and each name in
     `AGENTS` as a token of an agent acting on a principal's behalf; ``idp-down`` fails to verify.
 
-    The store fixture gives alice the lease; carol has alice's role but not the lease.
+    The store fixture gives alice control; carol has alice's role but not control.
     """
 
     ROLES: dict[str, Role | None] = {

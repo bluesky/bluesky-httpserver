@@ -71,12 +71,11 @@ _MIGRATION_1 = Migration(
         )
         """,
         """
-        CREATE TABLE control_lease(
+        CREATE TABLE control(
             singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-            lease_uid TEXT NOT NULL UNIQUE,
+            control_uid TEXT NOT NULL UNIQUE,
             holder TEXT NOT NULL,
-            acquired_at INTEGER NOT NULL CHECK(acquired_at >= 0),
-            expires_at INTEGER NOT NULL CHECK(expires_at >= 0)
+            acquired_at INTEGER NOT NULL CHECK(acquired_at >= 0)
         )
         """,
         """

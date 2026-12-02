@@ -20,12 +20,12 @@ async def test_catalog(client):
 
 
 @pytest.mark.asyncio
-async def test_control_lease(client):
-    response = await client.get("/api/v2/control-lease", headers=headers("reader"))
+async def test_control(client):
+    response = await client.get("/api/v2/control", headers=headers("reader"))
     assert response.status_code == 200
-    lease = response.json()["lease"]
-    assert lease["holder"] == "alice"
-    assert lease["expires_at"].endswith("Z")
+    control = response.json()["control"]
+    assert control["holder"] == "alice"
+    assert control["acquired_at"].endswith("Z")
 
 
 @pytest.mark.asyncio
@@ -48,7 +48,7 @@ async def test_unknown_resource(client, collection):
 async def test_events(client):
     response = await client.get("/api/v2/events", params={"after": 0}, headers=headers("reader"))
     assert response.status_code == 200
-    assert [e["event_type"] for e in response.json()["events"]] == ["lease.acquired"]
+    assert [e["event_type"] for e in response.json()["events"]] == ["control.claimed"]
 
 
 @pytest.mark.asyncio

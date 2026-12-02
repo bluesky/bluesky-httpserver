@@ -10,13 +10,13 @@ import threading
 from collections.abc import AsyncGenerator, Callable, Coroutine, Generator, Mapping, Sequence
 from typing import Any, Literal, Self, TypeVar
 
-from .async_client import AsyncQueueServerClient, LeaseHolder
+from .async_client import AsyncQueueServerClient
 from .errors import StaleRevision
 from .models import (
     ActiveExecution,
     Attempt,
+    Control,
     Event,
-    Lease,
     Operation,
     OperationCatalog,
     Queue,
@@ -177,29 +177,25 @@ class QueueServerClient:
         """Blocking `AsyncQueueServerClient.active_execution`."""
         return self._run(self._client.active_execution())
 
-    def lease(self) -> Lease | None:
-        """Blocking `AsyncQueueServerClient.lease`."""
-        return self._run(self._client.lease())
+    def control(self) -> Control | None:
+        """Blocking `AsyncQueueServerClient.control`."""
+        return self._run(self._client.control())
 
     def events(self, after: int = 0, limit: int = 100) -> list[Event]:
         """Blocking `AsyncQueueServerClient.events`."""
         return self._run(self._client.events(after, limit))
 
-    def acquire_lease(self, ttl_seconds: int, *, idempotency_key: str | None = None) -> Lease:
-        """Blocking `AsyncQueueServerClient.acquire_lease`."""
-        return self._run(self._client.acquire_lease(ttl_seconds, idempotency_key=idempotency_key))
+    def claim_control(self, *, idempotency_key: str | None = None) -> Control:
+        """Blocking `AsyncQueueServerClient.claim_control`."""
+        return self._run(self._client.claim_control(idempotency_key=idempotency_key))
 
-    def renew_lease(self, ttl_seconds: int, *, idempotency_key: str | None = None) -> Lease:
-        """Blocking `AsyncQueueServerClient.renew_lease`."""
-        return self._run(self._client.renew_lease(ttl_seconds, idempotency_key=idempotency_key))
+    def release_control(self, *, control_uid: str | None = None, idempotency_key: str | None = None) -> None:
+        """Blocking `AsyncQueueServerClient.release_control`."""
+        return self._run(self._client.release_control(control_uid=control_uid, idempotency_key=idempotency_key))
 
-    def release_lease(self, *, lease_uid: str | None = None, idempotency_key: str | None = None) -> None:
-        """Blocking `AsyncQueueServerClient.release_lease`."""
-        return self._run(self._client.release_lease(lease_uid=lease_uid, idempotency_key=idempotency_key))
-
-    def override_lease(self, reason: str, ttl_seconds: int, *, idempotency_key: str | None = None) -> Lease:
-        """Blocking `AsyncQueueServerClient.override_lease`."""
-        return self._run(self._client.override_lease(reason, ttl_seconds, idempotency_key=idempotency_key))
+    def take_control(self, note: str, *, idempotency_key: str | None = None) -> Control:
+        """Blocking `AsyncQueueServerClient.take_control`."""
+        return self._run(self._client.take_control(note, idempotency_key=idempotency_key))
 
     def submit(
         self,
@@ -297,12 +293,12 @@ class QueueServerClient:
         return edit(self.queue())
 
     @contextlib.contextmanager
-    def hold_lease(self, ttl_seconds: int = 60, *, release: bool = True) -> Generator[LeaseHolder, None, None]:
-        """Blocking `AsyncQueueServerClient.hold_lease`; renewal runs on the client's thread meanwhile."""
-        manager = self._client.hold_lease(ttl_seconds, release=release)
-        holder = self._run(manager.__aenter__())
+    def hold_control(self, *, release: bool = True) -> Generator[Control, None, None]:
+        """Blocking `AsyncQueueServerClient.hold_control`."""
+        manager = self._client.hold_control(release=release)
+        control = self._run(manager.__aenter__())
         try:
-            yield holder
+            yield control
         except BaseException as error:
             if not self._run(manager.__aexit__(type(error), error, error.__traceback__)):
                 raise

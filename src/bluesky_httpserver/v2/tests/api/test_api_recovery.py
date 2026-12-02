@@ -67,7 +67,7 @@ def error_code(response: httpx.Response) -> str:
 )
 async def test_stop_attempt(client, relay, worker, route, field):
     a = await dispatched(client, worker)
-    # Carol has the Run role but not the lease, which alice holds: a stop needs only the role.
+    # Carol has the Run role but not control, which alice holds: a stop needs only the role.
     response = await stop_attempt(client, route, a, "carol")
     assert response.status_code == 202
     assert response.headers["ETag"]

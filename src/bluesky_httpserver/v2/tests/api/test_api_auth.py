@@ -47,7 +47,7 @@ async def test_principal_without_role_is_forbidden(client):
 
 @pytest.mark.asyncio
 async def test_authentication_precedes_body_validation(client):
-    response = await client.post("/api/v2/control-lease", json={"ttl_seconds": "x"})
+    response = await client.post("/api/v2/control/take", json={"note": 5})
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "unauthenticated"
 

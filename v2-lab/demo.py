@@ -42,7 +42,7 @@ def main() -> None:
         catalog = client.catalog()
         print("catalog:", ", ".join(f"{d.operation_id} v{d.operation_version}" for d in catalog.operations))
         cursor = newest_event_id(client)
-        with client.hold_lease(ttl_seconds=60):
+        with client.hold_control():
             client.queue()  # the submit and start below are based on the queue as read here
             operation = client.submit("tst.count", "1", {"detectors": detectors, "num": 2})
             print(f"queued {operation.operation_id} as {operation.operation_uid}")

@@ -2,8 +2,8 @@
 
 Every mutation is checked in this order: authentication, role, body, ``Idempotency-Key``, ``If-Match`` (queue
 mutations only); then, in one transaction, a stored response for the same request is replayed if there is
-one, otherwise the store checks the lease, the revision and the mutation's own preconditions. A replay
-therefore returns the original response even if the lease, revision or catalog has changed since.
+one, otherwise the store checks control, the revision and the mutation's own preconditions. A replay
+therefore returns the original response even if control, the revision or the catalog has changed since.
 
 The two headers are read from the request rather than declared as FastAPI parameters: a declared required
 header would be refused with the generic ``invalid_request`` instead of its own code, and a declared optional
@@ -37,8 +37,8 @@ IDEMPOTENCY_ERRORS = ("idempotency_key_required", "invalid_idempotency_key", "id
 """Errors every mutation may return."""
 REVISION_ERRORS = ("precondition_required", "invalid_if_match", "stale_revision")
 """Errors of the ``If-Match`` check, which every queue mutation but a stop of an attempt may return."""
-QUEUE_EDIT_ERRORS = (*REVISION_ERRORS, "lease_required")
-"""Errors every queue mutation that needs the lease may return, besides `IDEMPOTENCY_ERRORS`."""
+QUEUE_EDIT_ERRORS = (*REVISION_ERRORS, "control_required")
+"""Errors every queue mutation that needs control may return, besides `IDEMPOTENCY_ERRORS`."""
 
 
 def mutation_headers(*, if_match: bool) -> dict[str, Any]:

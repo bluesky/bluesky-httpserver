@@ -10,7 +10,7 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 
 from ..._version import __version__
-from . import events, leases, queue
+from . import control, events, queue
 from .dependencies import ReadPrincipal, ServicesDep
 from .errors import install_error_handlers
 from .middleware import RequestIdMiddleware
@@ -28,9 +28,10 @@ the facility identity provider. Its roles bound what the caller may do; each rol
 | Role | Claim value | Allows |
 |---|---|---|
 | Read | `QueueServer.Read` | every `GET` |
-| Edit | `QueueServer.Edit` | taking the control lease and editing the queue |
-| Run | `QueueServer.Run` | starting queue executions, stopping them and their operations, and recovery |
-| Admin | `QueueServer.Admin` | taking the control lease from its holder |
+| Edit | `QueueServer.Edit` | claiming control and editing the queue |
+| Run | `QueueServer.Run` | taking control from its holder, starting queue executions, stopping them and their \
+operations, and recovery |
+| Admin | `QueueServer.Admin` | everything Run allows |
 
 The token must also name the client application it was issued to, such as an agent acting on a user's
 behalf; a token that does not is refused. Every change is recorded as the principal's, together with that
@@ -40,12 +41,10 @@ client: `submitted_via` on operations, `started_via` on queue executions and `cl
 
 1. `GET /api/v2/catalog` lists the operations that may be submitted, with the JSON Schema of each one's
    `parameters`.
-2. `POST /api/v2/control-lease` takes control of the instrument: only the holder may edit the queue, start a
-   queue execution or acknowledge recovery. Control belongs to the principal, not the client: every client
-   acting as it, such as an agent acting for a user, shares one lease. On `lease_held`, renew instead; that
-   fails with `lease_required` if someone else holds it. Renew before `expires_at`; a renewal never shortens
-   the lease. Releasing ends control for all of the principal's clients, so a client that is done just stops
-   renewing.
+2. `POST /api/v2/control/claim` takes control when nobody holds it: only the holder may edit the queue, start a
+   queue execution or acknowledge recovery. Control does not expire. It belongs to the principal, so all of its
+   sessions share it. `POST /api/v2/control/release` gives it up, and `POST /api/v2/control/take` takes it from
+   its holder with a note; neither changes what is running.
 3. `GET /api/v2/queue` returns the queue, and its revision as the `ETag` header, e.g. `"qrev-7"`.
 4. `POST /api/v2/operations` with `If-Match: "qrev-7"` and a new `Idempotency-Key`. The response's `ETag` is
    the new revision, for the next edit.
@@ -65,7 +64,7 @@ client: `submitted_via` on operations, `started_via` on queue executions and `cl
 
 ## Stopping and recovery
 
-Stopping needs the Run role but not the control lease, so an operator can stop work that another principal
+Stopping needs the Run role but not control, so an operator can stop work that another principal
 started. `GET /api/v2/active-execution` names the running queue execution and its live attempt.
 
 - `POST /api/v2/attempts/{attempt_uid}/safe-stop` pauses the running operation at its next checkpoint and
@@ -93,9 +92,12 @@ started. `GET /api/v2/active-execution` names the running queue execution and it
 
 _TAGS = [
     {"name": "catalog", "description": "Operations that may be submitted."},
-    {"name": "queue", "description": "The queue and its operations; edits need the control lease and `If-Match`."},
+    {"name": "queue", "description": "The queue and its operations; edits need control and `If-Match`."},
     {"name": "executions", "description": "Runs of the queue, and the attempts that execute its operations."},
-    {"name": "lease", "description": "Control of the instrument; one holder at a time."},
+    {
+        "name": "control",
+        "description": "Who may change the queue and start it; one holder at a time, until released or taken.",
+    },
     {"name": "events", "description": "Everything that happens to the queue, paged or streamed."},
     {"name": "health", "description": "Liveness and readiness; need no token."},
 ]
@@ -158,6 +160,6 @@ def create_app(lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]])
         return JSONResponse(request.app.openapi())
 
     app.include_router(queue.router, prefix="/api/v2")
-    app.include_router(leases.router, prefix="/api/v2")
+    app.include_router(control.router, prefix="/api/v2")
     app.include_router(events.router, prefix="/api/v2")
     return app

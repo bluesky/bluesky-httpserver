@@ -72,19 +72,21 @@ class IdempotencyConflict(StoreError):
         super().__init__("idempotency key was already used for a different request")
 
 
-class LeaseHeld(StoreError):
-    def __init__(self, holder: str, expires_at: int):
+class ControlHeld(StoreError):
+    def __init__(self, holder: str, acquired_at: int):
         self.holder = holder
-        self.expires_at = expires_at
-        super().__init__(f"control lease is held by {holder}")
+        self.acquired_at = acquired_at
+        super().__init__(f"control is held by {holder}")
 
 
-class LeaseRequired(StoreError):
-    def __init__(self, principal: str, lease_uid: str | None = None):
+class ControlRequired(StoreError):
+    def __init__(self, principal: str, control_uid: str | None = None):
         self.principal = principal
-        self.lease_uid = lease_uid
-        held = "the control lease" if lease_uid is None else f"control lease {lease_uid}"
-        super().__init__(f"{principal} does not hold {held}")
+        self.control_uid = control_uid
+        if control_uid is None:
+            super().__init__(f"{principal} does not hold control")
+        else:
+            super().__init__(f"{principal} does not hold control grant {control_uid}")
 
 
 class QueueEmpty(StoreError):

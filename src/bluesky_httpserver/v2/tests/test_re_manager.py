@@ -21,7 +21,7 @@ from bluesky_httpserver.v2.gateway import WorkerGateway
 from bluesky_httpserver.v2.store import AttemptState, EventRecord, EventType, OperationState, Store
 from bluesky_httpserver.v2.zmq_relay import ZmqManagerRelay
 
-from .conftest import CLIENT, acquire, start
+from .conftest import CLIENT, claim_control, start
 
 # Startup code of the worker, which runs in RE Manager's environment.
 STARTUP = """
@@ -179,7 +179,7 @@ async def test_gateway_runs_an_operation_on_re_manager(re_manager, db_path):
             descriptor = gateway.catalog().descriptor("demo.count", "1")
             assert descriptor.plan_name == "count_operation"
 
-            await acquire(store)
+            await claim_control(store)
             _, revision = await store.write(
                 lambda tx: tx.submit(
                     principal="alice",
@@ -246,7 +246,7 @@ async def test_killed_controller_resumes_the_running_attempt(re_manager, db_path
         descriptor = (await relay.plans_allowed("primary")).catalog.descriptor("demo.count", "1")
         store = await Store.open(db_path)
         try:
-            await acquire(store)
+            await claim_control(store)
             _, revision = await store.write(
                 lambda tx: tx.submit(
                     principal="alice",
@@ -323,7 +323,7 @@ async def test_stop_now_interrupts_a_wait(re_manager, db_path):
         try:
             await wait_until(lambda: gateway.readiness().ready, "the controller to be ready")
             descriptor = gateway.catalog().descriptor("demo.count", "1")
-            await acquire(store)
+            await claim_control(store)
             revision = 0
             operation_uids: list[str] = []
             for parameters in ({"detectors": ["primary"], "num": 2, "delay": 30}, {"detectors": ["primary"]}):
@@ -346,7 +346,7 @@ async def test_stop_now_interrupts_a_wait(re_manager, db_path):
             assert attempt_uid is not None
             await asyncio.sleep(2)  # the first reading is taken; the plan waits
 
-            # Bob does not hold the lease, which alice does.
+            # Bob does not hold control, which alice does.
             await store.write(
                 lambda tx: tx.request_stop_now(principal="bob", client_id=CLIENT, attempt_uid=attempt_uid)
             )

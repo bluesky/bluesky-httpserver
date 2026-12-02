@@ -15,15 +15,13 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from ..catalog import Catalog, OperationDescriptor
 from ..gateway import CatalogState, DispatchState, EnvironmentPresence, Readiness, WorkerReachability
 from ..store import (
-    LEASE_TTL_MAX_SECONDS,
-    LEASE_TTL_MIN_SECONDS,
     ActorKind,
     AttemptRecord,
     AttemptState,
+    ControlRecord,
     EventRecord,
     EventType,
     FailurePolicy,
-    LeaseRecord,
     OperationRecord,
     OperationState,
     QueueExecutionRecord,
@@ -58,27 +56,18 @@ class _RequestBody(_Model):
     model_config = ConfigDict(extra="forbid")
 
 
-class LeaseRequest(_RequestBody):
-    """Take or extend control of the instrument."""
+class ControlRelease(_RequestBody):
+    """Give up control, if the caller still holds the grant named."""
 
-    ttl_seconds: int = Field(ge=LEASE_TTL_MIN_SECONDS, le=LEASE_TTL_MAX_SECONDS)
-    """Seconds from now until control lapses unless renewed."""
-
-
-class LeaseReleaseRequest(_RequestBody):
-    """Give up control of the instrument, if the caller's lease is still the grant named."""
-
-    lease_uid: str
+    control_uid: str
     """The grant to release; if the caller holds another grant, nothing is released."""
 
 
-class LeaseOverrideRequest(_RequestBody):
-    """Take control of the instrument from its holder."""
+class ControlTakeover(_RequestBody):
+    """Take control from its holder."""
 
-    reason: _Note
-    """Why control is taken; recorded in the `lease.overridden` event. Must not be blank."""
-    ttl_seconds: int = Field(ge=LEASE_TTL_MIN_SECONDS, le=LEASE_TTL_MAX_SECONDS)
-    """Seconds from now until control lapses unless renewed."""
+    note: _Note
+    """Why control is taken; recorded in the `control.taken` event."""
 
 
 class RecoveryAcknowledgement(_RequestBody):
@@ -173,33 +162,26 @@ class QueueView(_Model):
         )
 
 
-class LeaseView(_Model):
-    """Control of the instrument, held by one principal and shared by every client acting as it."""
+class ControlView(_Model):
+    """Who may change the queue and start it; held until released or taken, never expires."""
 
-    lease_uid: str
-    """Identifies this grant of control."""
+    control_uid: str
+    """Identifies this grant; name it when releasing to release only control you claimed."""
     holder: str
-    """Principal in control."""
+    """Principal in control; all of its sessions share it."""
     acquired_at: datetime
-    """When control was taken."""
-    expires_at: datetime
-    """When control lapses unless renewed."""
+    """When it was claimed or taken."""
 
     @classmethod
-    def from_record(cls, record: LeaseRecord) -> LeaseView:
-        return cls(
-            lease_uid=record.lease_uid,
-            holder=record.holder,
-            acquired_at=utc(record.acquired_at),
-            expires_at=utc(record.expires_at),
-        )
+    def from_record(cls, record: ControlRecord) -> ControlView:
+        return cls(control_uid=record.control_uid, holder=record.holder, acquired_at=utc(record.acquired_at))
 
 
-class ControlLeaseView(_Model):
-    """Who controls the instrument."""
+class ControlState(_Model):
+    """Who holds control."""
 
-    lease: LeaseView | None
-    """The lease; null when nobody holds control."""
+    control: ControlView | None
+    """The grant of control; null when nobody holds control."""
 
 
 class QueueExecutionView(_Model):
@@ -315,8 +297,7 @@ class EventView(_Model):
     queue_revision: int
     """Queue revision after it happened."""
     payload: dict[str, Any]
-    """Details, as recorded; timestamps in it, such as a lease's `expires_at`, are integer microseconds since
-    the Unix epoch."""
+    """Details, as recorded; timestamps in it are integer microseconds since the Unix epoch."""
 
     @classmethod
     def from_record(cls, record: EventRecord) -> EventView:

@@ -20,7 +20,7 @@ from bluesky_httpserver.v2.store import (
 from bluesky_httpserver.v2.store.admin import backup, migrate, restore
 from bluesky_httpserver.v2.store.migrations import MIGRATIONS, Migration
 
-from .conftest import acquire, submit
+from .conftest import claim_control, submit
 
 EXTENDED = MIGRATIONS + (Migration(2, ("CREATE TABLE extra(x INTEGER)",)),)
 
@@ -28,7 +28,7 @@ EXTENDED = MIGRATIONS + (Migration(2, ("CREATE TABLE extra(x INTEGER)",)),)
 async def populated(path: Path) -> list[EventRecord]:
     store = await Store.open(path)
     try:
-        await acquire(store)
+        await claim_control(store)
         await submit(store, 0)
         return await store.events_after(0)
     finally:

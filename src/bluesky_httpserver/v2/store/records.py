@@ -103,14 +103,12 @@ class EventType(StrEnum):
         The queue stopped before running all admitted operations.
     QUEUE_EXECUTION_BLOCKED
         The queue stopped dispatching because an operation's outcome could not be proven.
-    LEASE_ACQUIRED
-        A principal took control of the instrument.
-    LEASE_RENEWED
-        The controlling principal extended its control.
-    LEASE_RELEASED
-        The controlling principal gave up control.
-    LEASE_OVERRIDDEN
-        An administrator took control, displacing any holder.
+    CONTROL_CLAIMED
+        A principal claimed control while nobody held it.
+    CONTROL_RELEASED
+        The principal holding control gave it up.
+    CONTROL_TAKEN
+        A principal took control, from its holder if anyone held it, with a note saying why.
     WORKER_FENCED
         A principal acknowledged recovery while RE Manager reported the worker idle; the block was cleared.
     """
@@ -132,10 +130,9 @@ class EventType(StrEnum):
     QUEUE_EXECUTION_COMPLETED = "queue_execution.completed"
     QUEUE_EXECUTION_STOPPED = "queue_execution.stopped"
     QUEUE_EXECUTION_BLOCKED = "queue_execution.blocked"
-    LEASE_ACQUIRED = "lease.acquired"
-    LEASE_RENEWED = "lease.renewed"
-    LEASE_RELEASED = "lease.released"
-    LEASE_OVERRIDDEN = "lease.overridden"
+    CONTROL_CLAIMED = "control.claimed"
+    CONTROL_RELEASED = "control.released"
+    CONTROL_TAKEN = "control.taken"
     WORKER_FENCED = "worker.fenced"
 
 
@@ -267,25 +264,22 @@ class QueueSnapshot:
 
 
 @dataclass(frozen=True)
-class LeaseRecord:
-    """Control of the instrument held by one principal.
+class ControlRecord:
+    """Who may change the queue and start it; held until released or taken, never expires.
 
     Attributes
     ----------
-    lease_uid : str
+    control_uid : str
         Identifies this grant of control.
     holder : str
         Principal in control.
     acquired_at : int
-        When control was taken.
-    expires_at : int
-        When control lapses unless renewed.
+        When control was claimed or taken.
     """
 
-    lease_uid: str
+    control_uid: str
     holder: str
     acquired_at: int
-    expires_at: int
 
 
 @dataclass(frozen=True)

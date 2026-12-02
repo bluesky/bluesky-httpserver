@@ -4,6 +4,7 @@ from bluesky_httpserver.v2.store import (
     ActorKind,
     AttemptNotFound,
     AttemptState,
+    ControlRequired,
     EventType,
     ExecutionActive,
     ExecutionNotFound,
@@ -11,7 +12,6 @@ from bluesky_httpserver.v2.store import (
     FailurePolicy,
     InvalidAttemptTransition,
     InvalidReorder,
-    LeaseRequired,
     OperationNotPending,
     OperationState,
     QueueEmpty,
@@ -20,7 +20,7 @@ from bluesky_httpserver.v2.store import (
 )
 
 from .conftest import (
-    acquire,
+    CLIENT,
     cancel,
     claim,
     claimed,
@@ -75,23 +75,21 @@ async def test_live_edits_are_claimed_in_order(store):
 
 
 @pytest.mark.asyncio
-async def test_lease_expiry_does_not_stop_admitted_work(store, clock):
-    _, _ = await submit(store, 0)
+async def test_a_change_of_control_does_not_stop_admitted_work(store):
+    a, _ = await submit(store, 0)
     b, revision = await submit(store, 1)
     execution, revision = await start(store, revision)
-    attempt, _, revision = await claimed(store)
-
-    clock.advance(3600)
-    with pytest.raises(LeaseRequired):
+    await store.write(lambda tx: tx.take_control(principal="bob", client_id=CLIENT, note="alignment"))
+    with pytest.raises(ControlRequired):
         await submit(store, revision)
-    await finish(store, attempt.attempt_uid)
-    attempt, operation, _ = await claimed(store)
-    assert operation.operation_uid == b.operation_uid
-    _, revision = await finish(store, attempt.attempt_uid)
-    assert await execution_state(store, execution.queue_execution_uid) is QueueExecutionState.COMPLETED
 
-    await acquire(store)
-    await submit(store, revision)
+    claimed_uids = []
+    for _ in range(2):
+        attempt, operation, _ = await claimed(store)
+        claimed_uids.append(operation.operation_uid)
+        await finish(store, attempt.attempt_uid)
+    assert claimed_uids == [a.operation_uid, b.operation_uid]
+    assert await execution_state(store, execution.queue_execution_uid) is QueueExecutionState.COMPLETED
 
 
 @pytest.mark.asyncio
@@ -102,7 +100,7 @@ async def test_stop_after_current(store):
     x = execution.queue_execution_uid
     attempt, _, revision = await claimed(store)
 
-    # Alice holds the lease; a stop needs none.
+    # Alice holds control; a stop needs none.
     stopping, _ = await stop(store, revision, x, principal="bob")
     assert stopping.state is QueueExecutionState.STOPPING
     assert await claim(store) is None

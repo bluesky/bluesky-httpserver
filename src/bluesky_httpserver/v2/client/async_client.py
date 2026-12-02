@@ -14,7 +14,6 @@ import ssl
 import time
 import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any, Literal, Self, TypeVar
 from urllib.parse import quote
 
@@ -24,8 +23,8 @@ from .errors import ApiError, OutcomeUnknown, StaleRevision, UnknownOperation, e
 from .models import (
     ActiveExecution,
     Attempt,
+    Control,
     Event,
-    Lease,
     Operation,
     OperationCatalog,
     Queue,
@@ -73,22 +72,6 @@ def _backoff(failures: int, base_seconds: float, cap_seconds: float, retry_after
     delay = min(cap_seconds, base_seconds * 2 ** max(0, failures - 1))
     delay = random.uniform(delay / 2, delay)
     return delay if retry_after is None else max(delay, retry_after)
-
-
-@dataclass
-class LeaseHolder:
-    """The control lease held by `AsyncQueueServerClient.hold_lease`.
-
-    Attributes
-    ----------
-    lease : Lease
-        The latest grant, updated by each renewal.
-    lost : ApiError or None
-        Set if the lease was lost (expired, overridden or released elsewhere), after which renewal stops.
-    """
-
-    lease: Lease
-    lost: ApiError | None = None
 
 
 class AsyncQueueServerClient:
@@ -355,17 +338,17 @@ class AsyncQueueServerClient:
         response = await self._request("GET", f"{_API}/active-execution")
         return ActiveExecution.model_validate_json(response.content)
 
-    async def lease(self) -> Lease | None:
-        """Return who controls the instrument, and until when.
+    async def control(self) -> Control | None:
+        """Return who holds control.
 
         Returns
         -------
-        Lease or None
+        Control or None
             None when nobody holds control.
         """
-        response = await self._request("GET", f"{_API}/control-lease")
-        lease = response.json()["lease"]
-        return None if lease is None else Lease.model_validate(lease)
+        response = await self._request("GET", f"{_API}/control")
+        control = response.json()["control"]
+        return None if control is None else Control.model_validate(control)
 
     async def events(self, after: int = 0, limit: int = 100) -> list[Event]:
         """Return events after ``after``, oldest first.
@@ -385,120 +368,82 @@ class AsyncQueueServerClient:
         response = await self._request("GET", f"{_API}/events", params={"after": after, "limit": limit})
         return [Event.model_validate(event) for event in response.json()["events"]]
 
-    async def acquire_lease(self, ttl_seconds: int, *, idempotency_key: str | None = None) -> Lease:
-        """Take control of the instrument. Needs the Edit role.
+    async def claim_control(self, *, idempotency_key: str | None = None) -> Control:
+        """Take control when nobody holds it. Needs the Edit role.
 
-        Only the holder may edit the queue or start queue executions; stopping needs only the Run role. See also
-        `hold_lease`.
+        Only the holder may edit the queue, start queue executions or acknowledge recovery; stopping needs only
+        the Run role. Control does not expire, and every client acting as the caller shares it. If the caller
+        already holds control, it is returned unchanged. See also `hold_control`.
 
         Parameters
         ----------
-        ttl_seconds : int
-            Seconds from now until control lapses unless renewed.
         idempotency_key : str, optional
             Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
 
         Returns
         -------
-        Lease
+        Control
 
         Raises
         ------
         ApiError
-            Code ``lease_held`` if anyone holds control, the caller included; the holder renews instead.
+            Code ``control_held`` if someone else holds control.
         """
+        return (await self._claim_control(idempotency_key))[0]
+
+    async def _claim_control(self, idempotency_key: str | None) -> tuple[Control, bool]:
+        """Claim control; the flag is true if this call claimed it, false if the caller already held it."""
         response = await self._mutate(
-            "POST",
-            f"{_API}/control-lease",
-            json={"ttl_seconds": ttl_seconds},
-            revision=None,
-            idempotency_key=idempotency_key,
+            "POST", f"{_API}/control/claim", revision=None, idempotency_key=idempotency_key
         )
-        return Lease.model_validate_json(response.content)
+        return Control.model_validate_json(response.content), response.status_code == 201
 
-    async def renew_lease(self, ttl_seconds: int, *, idempotency_key: str | None = None) -> Lease:
-        """Extend the caller's control to at least ``ttl_seconds`` from now. Needs the Edit role and the lease.
+    async def release_control(self, *, control_uid: str | None = None, idempotency_key: str | None = None) -> None:
+        """Give up the caller's control. Needs the Edit role and control.
 
-        A renewal never shortens the lease, so a client renewing it briefly cannot cut short a longer renewal by
-        another client acting as the caller.
+        Control is the caller's, so this ends it for every client acting as the caller. What is queued or running
+        stays as it is.
 
         Parameters
         ----------
-        ttl_seconds : int
-            Control lasts at least this many seconds from now, unless released or overridden.
-        idempotency_key : str, optional
-            Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
-
-        Returns
-        -------
-        Lease
-
-        Raises
-        ------
-        ApiError
-            Code ``lease_required`` if the caller does not hold the lease.
-        """
-        response = await self._mutate(
-            "POST",
-            f"{_API}/control-lease/renew",
-            json={"ttl_seconds": ttl_seconds},
-            revision=None,
-            idempotency_key=idempotency_key,
-        )
-        return Lease.model_validate_json(response.content)
-
-    async def release_lease(self, *, lease_uid: str | None = None, idempotency_key: str | None = None) -> None:
-        """Give up the caller's control. Needs the Edit role and the lease.
-
-        The lease is the caller's, so this ends control for every client acting as the caller, such as an agent
-        acting on its behalf. A running queue execution keeps running.
-
-        Parameters
-        ----------
-        lease_uid : str, optional
-            Release only this grant, so as to end only control this client took: if the caller holds another grant,
-            e.g. one taken through another client after this one lapsed, nothing is released.
+        control_uid : str, optional
+            Release only this grant, so as to end only control this client claimed: if the caller holds another
+            grant, nothing is released.
         idempotency_key : str, optional
             Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
 
         Raises
         ------
         ApiError
-            Code ``lease_required`` if the caller does not hold the lease, or holds another grant than
-            ``lease_uid``.
+            Code ``control_required`` if the caller does not hold control, or holds another grant than
+            ``control_uid``.
         """
         await self._mutate(
             "POST",
-            f"{_API}/control-lease/release",
-            json=None if lease_uid is None else {"lease_uid": lease_uid},
+            f"{_API}/control/release",
+            json=None if control_uid is None else {"control_uid": control_uid},
             revision=None,
             idempotency_key=idempotency_key,
         )
 
-    async def override_lease(self, reason: str, ttl_seconds: int, *, idempotency_key: str | None = None) -> Lease:
-        """Take control from whoever holds it. Needs the Admin role.
+    async def take_control(self, note: str, *, idempotency_key: str | None = None) -> Control:
+        """Take control from whoever holds it. Needs the Run role.
 
         Parameters
         ----------
-        reason : str
-            Why; recorded in the ``lease.overridden`` event with the previous holder.
-        ttl_seconds : int
-            Seconds from now until control lapses unless renewed.
+        note : str
+            Why; recorded in the ``control.taken`` event with the previous holder.
         idempotency_key : str, optional
             Sent as ``Idempotency-Key``, so resending the call acts at most once; a new key is made otherwise.
 
         Returns
         -------
-        Lease
+        Control
         """
         response = await self._mutate(
-            "POST",
-            f"{_API}/control-lease/override",
-            json={"reason": reason, "ttl_seconds": ttl_seconds},
-            revision=None,
-            idempotency_key=idempotency_key,
+            "POST", f"{_API}/control/take", json={"note": note}, revision=None, idempotency_key=idempotency_key
         )
-        return Lease.model_validate_json(response.content)
+        return Control.model_validate_json(response.content)
 
     async def submit(
         self,
@@ -509,7 +454,7 @@ class AsyncQueueServerClient:
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> Operation:
-        """Append an operation to the end of the queue. Needs the Edit role and the lease.
+        """Append an operation to the end of the queue. Needs the Edit role and control.
 
         ``parameters`` are checked against the catalog before anything is sent. An operation submitted while a
         queue execution is running runs in it.
@@ -564,7 +509,7 @@ class AsyncQueueServerClient:
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> Operation:
-        """Replace a queued operation by a new one at the same position. Needs the Edit role and the lease.
+        """Replace a queued operation by a new one at the same position. Needs the Edit role and control.
 
         The old operation becomes ``replaced``, and its ``replaced_by`` names the new one.
 
@@ -615,7 +560,7 @@ class AsyncQueueServerClient:
     async def cancel(
         self, operation_uid: str, *, revision: int | None = None, idempotency_key: str | None = None
     ) -> Operation:
-        """Remove a queued operation from the queue; it becomes ``cancelled``. Needs the Edit role and the lease.
+        """Remove a queued operation from the queue; it becomes ``cancelled``. Needs the Edit role and control.
 
         Parameters
         ----------
@@ -649,7 +594,7 @@ class AsyncQueueServerClient:
     async def reorder(
         self, operation_uids: Sequence[str], *, revision: int | None = None, idempotency_key: str | None = None
     ) -> Queue:
-        """Put the queued operations in a new order. Needs the Edit role and the lease.
+        """Put the queued operations in a new order. Needs the Edit role and control.
 
         Parameters
         ----------
@@ -688,9 +633,9 @@ class AsyncQueueServerClient:
         revision: int | None = None,
         idempotency_key: str | None = None,
     ) -> QueueExecution:
-        """Start running the queue, one operation at a time in queue order. Needs the Run role and the lease.
+        """Start running the queue, one operation at a time in queue order. Needs the Run role and control.
 
-        The execution also runs operations submitted after it started, and does not need the lease once started.
+        The execution also runs operations submitted after it started, and does not need control once started.
         It ends when no queued operation is left, when it is stopped, or when an operation fails under
         ``stop_on_failure``.
 
@@ -726,7 +671,7 @@ class AsyncQueueServerClient:
     async def stop_after_current(
         self, queue_execution_uid: str, *, revision: int | None = None, idempotency_key: str | None = None
     ) -> QueueExecution:
-        """Stop a running queue execution once its current operation finishes. Needs the Run role; the lease is
+        """Stop a running queue execution once its current operation finishes. Needs the Run role; control is
         not needed.
 
         The execution becomes ``stopping``, or ``stopped`` at once if no operation is claimed or running.
@@ -761,7 +706,7 @@ class AsyncQueueServerClient:
         return QueueExecution.model_validate_json(response.content)
 
     async def safe_stop(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
-        """Stop a live attempt safely. Needs the Run role; the lease is not needed.
+        """Stop a live attempt safely. Needs the Run role; control is not needed.
 
         The controller pauses the plan at its next checkpoint and aborts it; a plan in the middle of a move or a
         wait continues until then, which `stop_now` does not wait for. If the operation finishes first, its own
@@ -794,7 +739,7 @@ class AsyncQueueServerClient:
         return Attempt.model_validate_json(response.content)
 
     async def stop_now(self, attempt_uid: str, *, idempotency_key: str | None = None) -> Attempt:
-        """Stop a live attempt at once. Needs the Run role; the lease is not needed.
+        """Stop a live attempt at once. Needs the Run role; control is not needed.
 
         The controller pauses the plan immediately, interrupting a move or a wait in progress, and aborts it; this
         also escalates a `safe_stop` that has not taken effect yet. If the operation finishes first, or fails
@@ -830,7 +775,7 @@ class AsyncQueueServerClient:
         self, note: str, *, revision: int | None = None, idempotency_key: str | None = None
     ) -> QueueExecution:
         """Clear the dispatch block left by an attempt whose outcome could not be proven. Needs the Run role and
-        the lease.
+        control.
 
         Succeeds only while RE Manager reports nothing running. The blocked execution becomes ``stopped`` and
         queued operations stay queued; start a new queue execution to continue.
@@ -901,84 +846,48 @@ class AsyncQueueServerClient:
         return await edit(await self.queue())
 
     @contextlib.asynccontextmanager
-    async def hold_lease(
-        self, ttl_seconds: int = 60, *, release: bool = True
-    ) -> AsyncGenerator[LeaseHolder, None]:
-        """Hold the control lease while in the context, renewing it in the background.
+    async def hold_control(self, *, release: bool = True) -> AsyncGenerator[Control, None]:
+        """Hold control while in the context.
 
-        Takes control, or adopts the lease if the caller already holds it: the lease belongs to the caller, not to
-        this client, and every client acting as the caller shares it, such as an agent acting on its behalf.
+        Claims control, or uses it if the caller already holds it: control belongs to the caller, not to this
+        client, and every client acting as the caller shares it. Control the caller already held is left as it is.
 
-        On exit renewal stops, and with ``release`` a lease this context took is released, so control passes on at
-        once. A lease it adopted is left to the client that took it, since releasing it would end control for that
-        client too. The release names the grant this context took, so it never ends a newer one taken through
-        another client after this one lapsed. A release that fails is logged, and control lapses at its expiry.
-
-        Renewal happens every third of ``ttl_seconds``; if the lease is lost (expired, overridden or released
-        elsewhere), renewal stops and `LeaseHolder.lost` says why.
+        On exit, with ``release``, control this context claimed is released, so it passes on at once. The release
+        names the grant, so control taken over meanwhile, or the caller's newer grant, survives. A release that
+        fails is logged.
 
         Parameters
         ----------
-        ttl_seconds : int, optional
-            The lease is held for at least this many seconds after each renewal.
         release : bool, optional
-            Release on exit a lease this context took. If false, control outlives the context until it lapses or
-            is released, e.g. to hand it to the caller's next session without a gap another principal could take.
+            Release on exit control this context claimed. If false, control outlives the context until it is
+            released or taken, e.g. to hand it to the caller's next session without a gap another principal
+            could claim.
 
         Yields
         ------
-        LeaseHolder
+        Control
 
         Raises
         ------
         ApiError
-            Code ``lease_held`` if someone else holds the lease.
+            Code ``control_held`` if someone else holds control.
         """
-        taken: str | None = None
+        control, claimed = await self._claim_control(None)
         try:
-            lease = await self.acquire_lease(ttl_seconds)
-            taken = lease.lease_uid
-        except ApiError as error:
-            if error.code != "lease_held":
-                raise
-            try:
-                # Adopts a lease the caller already holds.
-                lease = await self.renew_lease(ttl_seconds)
-            except ApiError as renewal_error:
-                if renewal_error.code == "lease_required":
-                    raise error from None
-                raise
-        holder = LeaseHolder(lease)
-        task = asyncio.create_task(self._keep_renewed(holder, ttl_seconds), name="lease-renewal")
-        try:
-            yield holder
+            yield control
         finally:
-            task.cancel()
-            await asyncio.wait([task])
-            if release and taken is not None and holder.lost is None:
-                await self._release_taken(taken)
+            if release and claimed:
+                await self._release_claimed(control.control_uid)
 
-    async def _keep_renewed(self, holder: LeaseHolder, ttl_seconds: int) -> None:
-        interval = ttl_seconds / 3
-        while True:
-            await asyncio.sleep(interval)
-            try:
-                holder.lease = await self.renew_lease(ttl_seconds)
-            except (ApiError, httpx.TransportError) as error:
-                if isinstance(error, ApiError) and error.code == "lease_required":
-                    holder.lost = error
-                    logger.warning("lost the control lease: %s", error.message)
-                    return
-                # The lease stays valid until it expires, so two more tries remain.
-                logger.warning("could not renew the control lease, retrying in %g s: %s", interval, error)
-
-    async def _release_taken(self, lease_uid: str) -> None:
+    async def _release_claimed(self, control_uid: str) -> None:
         try:
-            await self.release_lease(lease_uid=lease_uid)
-        except (ApiError, httpx.TransportError) as error:
-            # lease_required: the grant has ended already, by expiry, override or a release elsewhere.
-            if not (isinstance(error, ApiError) and error.code == "lease_required"):
-                logger.warning("could not release the control lease, which lapses at its expiry: %s", error)
+            await self.release_control(control_uid=control_uid)
+        except ApiError as error:
+            # control_required: the grant has ended already, taken by someone else or released elsewhere.
+            if error.code != "control_required":
+                logger.warning("could not release control: %s", error)
+        except httpx.TransportError as error:
+            logger.warning("could not release control: %s", error)
 
     async def stream_events(
         self,

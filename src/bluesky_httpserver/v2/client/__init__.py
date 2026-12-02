@@ -1,13 +1,13 @@
 """Client of the v2 controller's HTTP API."""
 
-from .async_client import AsyncQueueServerClient, LeaseHolder, Token
+from .async_client import AsyncQueueServerClient, Token
 from .errors import ApiError, InvalidParameters, OutcomeUnknown, StaleRevision, UnknownOperation
 from .models import (
     ActiveExecution,
     Attempt,
+    Control,
     Descriptor,
     Event,
-    Lease,
     Operation,
     OperationCatalog,
     Queue,
@@ -21,11 +21,10 @@ __all__ = [
     "ApiError",
     "AsyncQueueServerClient",
     "Attempt",
+    "Control",
     "Descriptor",
     "Event",
     "InvalidParameters",
-    "Lease",
-    "LeaseHolder",
     "Operation",
     "OperationCatalog",
     "OutcomeUnknown",

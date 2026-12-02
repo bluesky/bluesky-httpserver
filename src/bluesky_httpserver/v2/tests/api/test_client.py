@@ -166,7 +166,7 @@ async def test_queue_edits_track_the_revision(live: LiveController):
         AsyncQueueServerClient(live.url, "alice") as rival,
         AsyncQueueServerClient(live.url, "bob") as bob,
     ):
-        await editor.acquire_lease(60)
+        await editor.claim_control()
         assert editor.revision is None
         assert (await editor.queue()).revision == 0
         assert editor.revision == 0
@@ -189,7 +189,7 @@ async def test_queue_edits_track_the_revision(live: LiveController):
         await bob.queue()
         with pytest.raises(ApiError) as refused:
             await bob.submit("demo.count", "1", {"num": 3})
-        assert (refused.value.code, refused.value.status_code) == ("lease_required", 403)
+        assert (refused.value.code, refused.value.status_code) == ("control_required", 403)
         assert refused.value.request_id
 
 
@@ -199,7 +199,7 @@ async def test_edit_queue_redecides_on_a_stale_revision(live: LiveController):
         AsyncQueueServerClient(live.url, "alice") as editor,
         AsyncQueueServerClient(live.url, "alice") as rival,
     ):
-        await editor.acquire_lease(60)
+        await editor.claim_control()
         seen: list[int] = []
 
         async def edit(queue: Queue) -> Operation:
@@ -217,7 +217,7 @@ async def test_edit_queue_redecides_on_a_stale_revision(live: LiveController):
 @pytest.mark.asyncio
 async def test_submit_is_checked_against_the_catalog(live: LiveController):
     async with AsyncQueueServerClient(live.url, "alice") as client:
-        await client.acquire_lease(60)
+        await client.claim_control()
         await client.queue()
         with pytest.raises(InvalidParameters) as invalid:
             await client.submit("demo.count", "1", {"num": 0})
@@ -229,58 +229,36 @@ async def test_submit_is_checked_against_the_catalog(live: LiveController):
         with pytest.raises(UnknownOperation):
             await client.submit("demo.missing", "1", {})
         # Nothing was written.
-        assert [e.event_type for e in await client.events()] == ["lease.acquired"]
+        assert [e.event_type for e in await client.events()] == ["control.claimed"]
 
 
 @pytest.mark.asyncio
-async def test_hold_lease_renews_shares_and_notices_loss(live: LiveController):
+async def test_hold_control_releases_only_control_it_claimed(live: LiveController):
     async with (
         AsyncQueueServerClient(live.url, "alice") as alice,
         AsyncQueueServerClient(live.url, "agent-for-alice") as agent,
         AsyncQueueServerClient(live.url, "admin") as admin,
     ):
-        async with alice.hold_lease(ttl_seconds=5) as holder:
-            expires_at = holder.lease.expires_at
-            await asyncio.sleep(2.5)
-            assert holder.lease.expires_at > expires_at
-            # An agent acting for alice adopts her lease; leaving its context does not end it for her.
-            async with agent.hold_lease(ttl_seconds=5) as shared:
-                assert shared.lease.lease_uid == holder.lease.lease_uid
-            lease = await alice.lease()
-            assert lease is not None and lease.lease_uid == holder.lease.lease_uid
-        # Leaving hers releases the lease she took.
-        assert await alice.lease() is None
+        async with alice.hold_control() as held:
+            # An agent acting for alice uses her control; leaving its context does not end it for her.
+            async with agent.hold_control() as shared:
+                assert shared.control_uid == held.control_uid
+            control = await alice.control()
+            assert control is not None and control.control_uid == held.control_uid
+        # Leaving hers releases the control she claimed.
+        assert await alice.control() is None
 
-        await alice.acquire_lease(60)
-        async with alice.hold_lease(ttl_seconds=5) as holder:  # adopts the lease alice holds
-            await admin.override_lease("maintenance", 60)
-            async with asyncio.timeout(5):
-                while holder.lost is None:
-                    await asyncio.sleep(0.05)
-            assert holder.lost.code == "lease_required"
-        lease = await alice.lease()
-        assert lease is not None and lease.holder == "admin"
+        # Control taken over meanwhile survives the release on exit, which names the grant this context claimed.
+        async with alice.hold_control():
+            await admin.take_control("maintenance")
+        control = await alice.control()
+        assert control is not None and control.holder == "admin"
 
-
-@pytest.mark.asyncio
-async def test_hold_lease_keeps_or_releases_only_the_grant_it_took(live: LiveController):
-    async with (
-        AsyncQueueServerClient(live.url, "alice") as alice,
-        AsyncQueueServerClient(live.url, "agent-for-alice") as agent,
-    ):
-        async with alice.hold_lease(ttl_seconds=60, release=False) as kept:
+        await admin.release_control()
+        async with alice.hold_control(release=False) as kept:
             pass
-        lease = await alice.lease()
-        assert lease is not None and lease.lease_uid == kept.lease.lease_uid
-        await alice.release_lease()
-
-        # The grant this context took ends, and the agent takes a new one for alice before the context exits: the
-        # release on exit names the ended grant, so the agent's stays.
-        async with alice.hold_lease(ttl_seconds=60):
-            await agent.release_lease()
-            newer = await agent.acquire_lease(60)
-        lease = await alice.lease()
-        assert lease is not None and lease.lease_uid == newer.lease_uid
+        control = await alice.control()
+        assert control is not None and control.control_uid == kept.control_uid
 
 
 @pytest.mark.asyncio
@@ -289,7 +267,7 @@ async def test_event_stream_resumes_across_a_restart(live: LiveController):
         AsyncQueueServerClient(live.url, "reader") as reader,
         AsyncQueueServerClient(live.url, "alice") as editor,
     ):
-        await editor.acquire_lease(3600)
+        await editor.claim_control()
         await editor.queue()
         await editor.submit("demo.count", "1", {"num": 1})
         async with contextlib.aclosing(reader.stream_events(reconnect_seconds=0.1)) as stream:
@@ -300,7 +278,7 @@ async def test_event_stream_resumes_across_a_restart(live: LiveController):
             async with asyncio.timeout(10):
                 events.append(await anext(stream))
         assert [e.event_id for e in events] == [1, 2, 3]
-        assert [e.event_type for e in events] == ["lease.acquired", "operation.submitted", "operation.submitted"]
+        assert [e.event_type for e in events] == ["control.claimed", "operation.submitted", "operation.submitted"]
 
 
 @pytest.mark.asyncio
@@ -324,8 +302,8 @@ async def test_event_stream_reconnects_with_a_fresh_token_when_it_ends(live: Liv
         async with contextlib.aclosing(reader.stream_events(reconnect_seconds=0.05)) as stream:
             task = asyncio.create_task(first(stream))
             await asyncio.sleep(0.3)
-            await editor.acquire_lease(60)
-            assert (await task).event_type == "lease.acquired"
+            await editor.claim_control()
+            assert (await task).event_type == "control.claimed"
         assert calls >= 2
 
 
@@ -333,7 +311,7 @@ def test_walkthrough(live: LiveController):
     """Spec C1's walkthrough: take control, submit, start, follow the events, see a failure, acknowledge."""
     live.relay.outcomes.extend(["failed", "environment_lost"])
     transcript: list[str] = []
-    with QueueServerClient(live.url, "alice") as client, client.hold_lease(ttl_seconds=60):
+    with QueueServerClient(live.url, "alice") as client, client.hold_control():
         descriptor = client.catalog().descriptor("demo.count", "1")
         client.queue()
         for n in (1, 2):
@@ -398,7 +376,7 @@ async def test_seeing_a_change_through_events_does_not_rebase_edits(live: LiveCo
         AsyncQueueServerClient(live.url, "alice") as agent,
         AsyncQueueServerClient(live.url, "alice") as other_session,
     ):
-        await agent.acquire_lease(60)
+        await agent.claim_control()
         read = await agent.queue()
         await other_session.submit("demo.count", "1", {"num": 99}, revision=read.revision)
         if seen_through == "events":
@@ -416,7 +394,7 @@ async def test_seeing_a_change_through_events_does_not_rebase_edits(live: LiveCo
 @pytest.mark.asyncio
 async def test_tasks_sharing_a_client_edit_from_their_own_reads(live: LiveController):
     async with AsyncQueueServerClient(live.url, "alice") as client:
-        await client.acquire_lease(60)
+        await client.claim_control()
         await client.queue()
         uids = [(await client.submit("demo.count", "1", {"num": n})).operation_uid for n in (1, 2)]
         bases: list[tuple[int, int | None]] = []
@@ -441,7 +419,7 @@ async def test_tasks_sharing_a_client_edit_from_their_own_reads(live: LiveContro
 
 def test_threads_sharing_a_client_edit_from_their_own_reads(live: LiveController):
     with QueueServerClient(live.url, "alice") as client:
-        client.acquire_lease(60)
+        client.claim_control()
         read = client.queue()
 
         def other_thread() -> None:
@@ -465,7 +443,7 @@ async def test_an_edit_without_a_read_is_refused_before_sending(live: LiveContro
         sent.append(f"{request.method} {request.url.path}")
 
     async with AsyncQueueServerClient(live.url, "alice") as client:
-        await client.acquire_lease(60)
+        await client.claim_control()
         client._http.event_hooks = {"request": [record]}
         edits = [
             client.submit("demo.count", "1", {"num": 1}),
@@ -487,7 +465,7 @@ async def test_an_edit_without_a_read_is_refused_before_sending(live: LiveContro
 @pytest.mark.asyncio
 async def test_a_mutation_is_resent_with_one_key_and_revision(live: LiveController):
     async with AsyncQueueServerClient(live.url, "alice", retry_seconds=0.01) as agent:
-        await agent.acquire_lease(60)
+        await agent.claim_control()
         read = await agent.queue()
         bad_gateway = httpx.Response(502, html="<html>Bad Gateway</html>")
         unavailable = httpx.Response(503, headers={"Retry-After": "0"}, text="busy")
@@ -506,7 +484,7 @@ async def test_a_failed_mutation_can_be_resent_from_its_error(live: LiveControll
         AsyncQueueServerClient(live.url, "alice", retries=1, retry_seconds=0.01) as agent,
         AsyncQueueServerClient(live.url, "alice") as other_session,
     ):
-        await agent.acquire_lease(60)
+        await agent.claim_control()
         read = await agent.queue()
         scripted(agent, "/api/v2/operations", "lose", "lose")
         with pytest.raises(OutcomeUnknown) as unknown:
@@ -544,7 +522,7 @@ async def test_event_stream_reconnects_after_transient_refusals(live: LiveContro
         AsyncQueueServerClient(live.url, lambda: next(tokens)) as reader,
         AsyncQueueServerClient(live.url, "alice") as editor,
     ):
-        await editor.acquire_lease(60)
+        await editor.claim_control()
         transport = scripted(
             reader,
             "/api/v2/events/stream",
@@ -555,7 +533,7 @@ async def test_event_stream_reconnects_after_transient_refusals(live: LiveContro
         )
         stream = reader.stream_events(reconnect_seconds=0.01, max_reconnect_seconds=0.05)
         try:
-            assert (await anext(stream)).event_type == "lease.acquired"
+            assert (await anext(stream)).event_type == "control.claimed"
             await editor.queue()
             await editor.submit("demo.count", "1", {"num": 1})
             async with asyncio.timeout(10):
@@ -587,7 +565,7 @@ async def test_stop_now_ends_the_active_execution(live: LiveController):
     ):
         idle = await carol.active_execution()
         assert (idle.queue_execution, idle.live_attempt) == (None, None)
-        await alice.acquire_lease(60)
+        await alice.claim_control()
         await alice.queue()
         operation = await alice.submit("demo.count", "1", {"num": 1})
         execution = await alice.start_execution()
@@ -598,7 +576,7 @@ async def test_stop_now_ends_the_active_execution(live: LiveController):
         assert active.queue_execution.queue_execution_uid == execution.queue_execution_uid
         assert active.live_attempt.operation_uid == operation.operation_uid
 
-        # carol has the Run role but not the lease.
+        # carol has the Run role but not control.
         attempt = await carol.stop_now(active.live_attempt.attempt_uid)
         assert attempt.stop_now_requested_at is not None and attempt.safe_stop_requested_at is None
         async with asyncio.timeout(10):

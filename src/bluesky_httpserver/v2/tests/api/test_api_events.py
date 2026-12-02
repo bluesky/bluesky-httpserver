@@ -47,7 +47,7 @@ async def test_backlog_then_close_at_expiry(client, authenticator):
     received = blocks(response)
     assert len(received) == 3
     for event_id, (block, event_type) in enumerate(
-        zip(received, ["lease.acquired", "operation.submitted", "operation.submitted"]), start=1
+        zip(received, ["control.claimed", "operation.submitted", "operation.submitted"]), start=1
     ):
         assert_event_block(block, event_id, event_type)
 
@@ -81,6 +81,6 @@ async def test_heartbeat(client, authenticator):
 async def test_live_delivery(client, authenticator, store):
     authenticator.expires_at = int(time.time()) + 1
     task = asyncio.create_task(stream(client, last_event_id="1"))
-    await store.write(lambda tx: tx.release_lease(principal="alice", client_id=CLIENT))
+    await store.write(lambda tx: tx.release_control(principal="alice", client_id=CLIENT))
     response = await task
-    assert "id: 2\nevent: lease.released\n" in response.text
+    assert "id: 2\nevent: control.released\n" in response.text
