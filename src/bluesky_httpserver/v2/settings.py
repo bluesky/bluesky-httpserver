@@ -10,6 +10,11 @@
     tenant_id = "<directory GUID>"
     client_id = "<API application GUID>"
 
+    [identity.clients]
+    "<web console client GUID>" = "operate"
+    "<personal token helper client GUID>" = "propose"
+    "<agent application GUID>" = "propose"
+
     [manager]
     control_address = "ipc:///run/bluesky/manager-control"
     info_address = "ipc:///run/bluesky/manager-info"
@@ -23,6 +28,7 @@
 
 The file holds no secret: access tokens are verified with the identity provider's public signing keys. Any
 other OpenID Connect provider takes ``provider = "oidc"`` with ``issuer``, ``audience`` and ``jwks_uri``.
+Each client application whose tokens are accepted is listed with the highest role a request through it may use.
 Unknown keys are refused.
 """
 
@@ -35,7 +41,13 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .identity import OidcSettings
+from .identity import OidcSettings, Role
+
+_RoleName = Literal["read", "propose", "operate", "admin"]
+
+
+def _caps(clients: dict[str, _RoleName]) -> dict[str, Role]:
+    return {client: Role[role.upper()] for client, role in clients.items()}
 
 
 class _Section(BaseModel):
@@ -53,6 +65,9 @@ class OidcIdentity(_Section):
     """Value that must appear in ``aud``; identifies this API, not a client app."""
     jwks_uri: str
     """HTTPS URL of the issuer's signing keys (JWK Set)."""
+    clients: dict[str, _RoleName] = Field(min_length=1)
+    """Client applications whose tokens are accepted, each with the highest role a request through it may use;
+    tokens of any other client are refused."""
     principal_claim: str | None = None
     """Claim whose string value identifies the caller; None takes the default: ``sub``."""
     client_claim: str | None = None
@@ -60,6 +75,10 @@ class OidcIdentity(_Section):
     None takes the default: ``azp``."""
     roles_claim: str | None = None
     """Claim holding the caller's rights; None takes the default: ``scope``."""
+    scope_claim: str | None = None
+    """Claim holding the delegated scopes of a token acting for a person; its ``Queue.<Role>`` values cap the
+    token's role. A token without the claim, such as an application's own token, is not capped by scope. None:
+    scopes are not read."""
     leeway_seconds: int | None = None
     """Clock skew tolerated on ``exp``, ``nbf`` and ``iat``, in seconds; None takes the default: 60."""
 
@@ -70,7 +89,8 @@ class OidcIdentity(_Section):
 
     def oidc_settings(self) -> OidcSettings:
         """Settings of the token verifier."""
-        return OidcSettings(**self.model_dump(exclude={"provider"}, exclude_none=True))
+        dumped = self.model_dump(exclude={"provider", "clients"}, exclude_none=True)
+        return OidcSettings(**dumped, clients=_caps(self.clients))
 
 
 class EntraIdentity(_Section):
@@ -81,6 +101,9 @@ class EntraIdentity(_Section):
     """Directory (tenant) ID, a GUID."""
     client_id: str
     """Application (client) ID of the API registration, a GUID."""
+    clients: dict[str, _RoleName] = Field(min_length=1)
+    """Application (client) IDs whose tokens are accepted, GUIDs, each with the highest role a request through it
+    may use; tokens of any other client are refused."""
     leeway_seconds: int | None = None
     """Clock skew tolerated on ``exp``, ``nbf`` and ``iat``, in seconds; None takes the default: 60."""
 
@@ -91,7 +114,8 @@ class EntraIdentity(_Section):
 
     def oidc_settings(self) -> OidcSettings:
         """Settings of the token verifier."""
-        return OidcSettings.entra(**self.model_dump(exclude={"provider"}, exclude_none=True))
+        dumped = self.model_dump(exclude={"provider", "clients"}, exclude_none=True)
+        return OidcSettings.entra(**dumped, clients=_caps(self.clients))
 
 
 class GatewaySettings(_Section):

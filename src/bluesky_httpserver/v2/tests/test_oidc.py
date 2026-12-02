@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 from bluesky_httpserver.v2.identity import (
     AuthenticationFailed,
+    ClientNotAllowed,
     IdentityProviderUnavailable,
     OidcAuthenticator,
     OidcSettings,
@@ -30,13 +31,22 @@ from .conftest import FakeMonotonic
 ISSUER = "https://idp.example/realms/facility"
 AUDIENCE = "queueserver-api"
 JWKS_URI = "https://idp.example/realms/facility/keys"
-SETTINGS = OidcSettings(issuer=ISSUER, audience=AUDIENCE, jwks_uri=JWKS_URI)
+CALLER_APP = "beamline-ui"
+"""Client application the generic tokens are issued to."""
+SETTINGS = OidcSettings(
+    issuer=ISSUER, audience=AUDIENCE, jwks_uri=JWKS_URI, clients={CALLER_APP: Role.ADMIN, "agent-app": Role.ADMIN}
+)
+SCOPED = dataclasses.replace(
+    SETTINGS,
+    roles_claim="roles",
+    scope_claim="scp",
+    clients={CALLER_APP: Role.ADMIN, "capped-app": Role.PROPOSE},
+)
+"""Rights in ``roles``, delegated scopes in ``scp``, and a client capped at Propose."""
 
 TENANT = "11111111-2222-3333-4444-555555555555"
 CLIENT = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 OID = "99999999-8888-7777-6666-555555555555"
-CALLER_APP = "beamline-ui"
-"""Client application the generic tokens are issued to."""
 AGENT_APP = "77777777-6666-5555-4444-333333333333"
 """Entra app registration of an agent that exchanged a user's token on behalf of the user."""
 
@@ -412,13 +422,53 @@ async def test_client_claim_is_configurable(idp_key):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "overrides, role",
+    [
+        # A token acting for a person is capped by its delegated scope.
+        ({"scp": "Queue.Propose"}, Role.PROPOSE),
+        ({"scp": "openid Queue.Admin"}, Role.OPERATE),
+        ({"scp": "openid"}, None),
+        ({"roles": ABSENT, "scp": "Queue.Operate"}, None),
+        # An application's own token carries no scope, so only its roles and its client bound it.
+        ({}, Role.OPERATE),
+        ({"azp": "capped-app"}, Role.PROPOSE),
+        ({"azp": "capped-app", "scp": "Queue.Read"}, Role.READ),
+    ],
+)
+async def test_role_is_the_lowest_of_identity_scope_and_client(idp_key, overrides, role):
+    fake = FakeIdentityProvider(JWKS_URI, [idp_key])
+    async with make_authenticator(SCOPED, fake, FakeMonotonic()) as authenticator:
+        token = valid(idp_key, **{"scope": ABSENT, "roles": ["QueueServer.Operate"], **overrides})
+        assert (await authenticator.authenticate(token)).role is role
+
+
+@pytest.mark.asyncio
+async def test_malformed_scope_claim_is_refused(idp_key):
+    fake = FakeIdentityProvider(JWKS_URI, [idp_key])
+    async with make_authenticator(SCOPED, fake, FakeMonotonic()) as authenticator:
+        assert await refusal(authenticator, valid(idp_key, scp=5)) == "malformed scope claim"
+
+
+@pytest.mark.asyncio
+async def test_token_of_an_unlisted_client_is_refused(idp, idp_key):
+    authenticator, _, _ = idp
+    with pytest.raises(ClientNotAllowed) as exc_info:
+        await authenticator.authenticate(valid(idp_key, azp="unknown-app"))
+    assert exc_info.value.client_id == "unknown-app"
+
+
+@pytest.mark.asyncio
 async def test_entra_preset(idp_key):
-    settings = OidcSettings.entra(tenant_id=TENANT.upper(), client_id="{" + CLIENT + "}")
+    settings = OidcSettings.entra(
+        tenant_id=TENANT.upper(), client_id="{" + CLIENT + "}", clients={AGENT_APP.upper(): Role.OPERATE}
+    )
     assert settings.issuer == f"https://login.microsoftonline.com/{TENANT}/v2.0"
     assert settings.audience == CLIENT
     assert settings.jwks_uri == f"https://login.microsoftonline.com/{TENANT}/discovery/v2.0/keys"
     assert settings.principal_claim == "oid"
-    assert settings.roles_claim == "roles"
+    assert (settings.roles_claim, settings.scope_claim) == ("roles", "scp")
+    assert settings.clients == {AGENT_APP: Role.OPERATE}
 
     expires_at = int(time.time()) + 3600
     entra_claims = {
@@ -433,7 +483,7 @@ async def test_entra_preset(idp_key):
         "sub": "pairwise-subject",
         "tid": TENANT,
         "ver": "2.0",
-        "scp": "access_as_user",
+        "scp": "Queue.Operate",
         "roles": ["QueueServer.Read", "QueueServer.Operate", "Other.Role"],
     }
 
@@ -445,9 +495,11 @@ async def test_entra_preset(idp_key):
     async with make_authenticator(settings, fake, FakeMonotonic()) as authenticator:
         expected = Principal(id=OID, client_id=AGENT_APP, role=Role.OPERATE, expires_at=expires_at)
         assert await authenticator.authenticate(token()) == expected
+        assert (await authenticator.authenticate(token(scp="Queue.Propose"))).role is Role.PROPOSE
         assert await refusal(authenticator, token(oid=ABSENT)) == "missing or malformed principal claim"
-        v1_issuer = f"https://sts.windows.net/{TENANT}/"
-        assert await refusal(authenticator, token(iss=v1_issuer)) == "invalid token claims"
+        # Entra issues tokens of the older token version from another issuer; they are refused.
+        sts_issuer = f"https://sts.windows.net/{TENANT}/"
+        assert await refusal(authenticator, token(iss=sts_issuer)) == "invalid token claims"
 
 
 @pytest.mark.parametrize(
@@ -459,6 +511,9 @@ async def test_entra_preset(idp_key):
         {"audience": " queueserver-api"},
         {"principal_claim": ""},
         {"leeway_seconds": 301},
+        {"clients": {}},
+        {"clients": {" beamline-ui": Role.READ}},
+        {"scope_claim": ""},
     ],
 )
 def test_settings_refused(changes):
@@ -466,6 +521,9 @@ def test_settings_refused(changes):
         dataclasses.replace(SETTINGS, **changes)
 
 
-def test_entra_ids_must_be_guids():
+@pytest.mark.parametrize(
+    "tenant_id, clients", [("contoso.onmicrosoft.com", {AGENT_APP: Role.READ}), (TENANT, {"agent-app": Role.READ})]
+)
+def test_entra_ids_must_be_guids(tenant_id, clients):
     with pytest.raises(ValueError):
-        OidcSettings.entra(tenant_id="contoso.onmicrosoft.com", client_id=CLIENT)
+        OidcSettings.entra(tenant_id=tenant_id, client_id=CLIENT, clients=clients)

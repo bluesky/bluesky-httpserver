@@ -33,9 +33,12 @@ the facility identity provider. Each role includes those above it.
 starting the queue, and acknowledging recovery; stopping at any time |
 | Admin | `QueueServer.Admin` | everything Operate allows |
 
-The token must also name the client application it was issued to; a token that does not is refused. Every
-change is recorded as the principal's, together with its client: `proposed_via` on proposals, `submitted_via` on
-operations, `started_via` on queue executions and `client_id` on events.
+A request may use the lowest of: the role its identity holds; for a token acting for a person, the delegated
+scope it was issued for (`Queue.Read`, `Queue.Propose`, `Queue.Operate` or `Queue.Admin`); and the cap of the
+client application it was issued to. A token from a client application this controller does not accept is
+refused with 403 `client_not_allowed`. Every change is recorded as the principal's, together with its client:
+`proposed_via` on proposals, `submitted_via` on operations, `started_via` on queue executions and `client_id` on
+events.
 
 ## Proposing work
 

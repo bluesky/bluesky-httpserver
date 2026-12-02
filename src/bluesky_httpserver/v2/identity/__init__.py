@@ -4,6 +4,7 @@ from .oidc import OidcAuthenticator, OidcSettings
 from .principal import (
     AuthenticationFailed,
     Authenticator,
+    ClientNotAllowed,
     IdentityProviderUnavailable,
     InsufficientRole,
     Principal,
@@ -15,6 +16,7 @@ from .principal import (
 __all__ = [
     "AuthenticationFailed",
     "Authenticator",
+    "ClientNotAllowed",
     "IdentityProviderUnavailable",
     "InsufficientRole",
     "OidcAuthenticator",

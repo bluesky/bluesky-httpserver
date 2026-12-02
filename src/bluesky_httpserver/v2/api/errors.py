@@ -16,7 +16,7 @@ from starlette.exceptions import HTTPException
 
 from ..catalog import InvalidParameters, UnknownOperation
 from ..gateway import CatalogUnavailable, NoFenceEvidence
-from ..identity import AuthenticationFailed, IdentityProviderUnavailable, InsufficientRole
+from ..identity import AuthenticationFailed, ClientNotAllowed, IdentityProviderUnavailable, InsufficientRole
 from ..store import (
     AttemptNotFound,
     AttemptNotLive,
@@ -57,6 +57,9 @@ ERRORS: dict[str, ErrorCode] = {
     ),
     "identity_provider_unavailable": ErrorCode(
         503, "The token could not be checked because the identity provider's signing keys are unavailable; retry."
+    ),
+    "client_not_allowed": ErrorCode(
+        403, "The token was issued to a client application this controller does not accept."
     ),
     "invalid_request": ErrorCode(
         422, "The body, a query or a path parameter is malformed; `details.errors` lists each problem."
@@ -133,7 +136,12 @@ ERRORS: dict[str, ErrorCode] = {
     "internal_error": ErrorCode(500, "Unexpected server failure; report the `request_id`."),
 }
 
-AUTHENTICATION_ERRORS = ("unauthenticated", "insufficient_role", "identity_provider_unavailable")
+AUTHENTICATION_ERRORS = (
+    "unauthenticated",
+    "insufficient_role",
+    "identity_provider_unavailable",
+    "client_not_allowed",
+)
 """Errors every route but ``/health`` and ``/ready`` may return."""
 
 
@@ -188,6 +196,7 @@ def error_response(
 # Errors whose response needs nothing beyond code and message; keyed by exact type.
 _CODES: dict[type[Exception], str] = {
     IdentityProviderUnavailable: "identity_provider_unavailable",
+    ClientNotAllowed: "client_not_allowed",
     ControlRequired: "control_required",
     IdempotencyConflict: "idempotency_conflict",
     OperationNotFound: "not_found",

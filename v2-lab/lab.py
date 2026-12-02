@@ -4,7 +4,8 @@
                            and the settings of bluesky-httpserver v1 for compare.py (state/v1/)
     python lab.py issuer   serve the token signing keys at https://localhost:8443/jwks.json
     python lab.py token    print an access token; --sub names the caller, --role grants its rights, --client names
-                           the application it acts through, e.g. an agent acting for --sub
+                           the application it acts through, e.g. an agent acting for --sub, and --scope caps the
+                           role as the delegated scope of a token acting for a person
 
 The issuer stands in for the facility identity provider: the controller verifies tokens as it would in production,
 fetching the signing keys over HTTPS. Whoever can read state/signing-key.pem can mint any token, so this is for a
@@ -48,8 +49,11 @@ ISSUER_PORT = 8443
 ISSUER = f"https://localhost:{ISSUER_PORT}"
 JWKS_URI = f"{ISSUER}/jwks.json"
 AUDIENCE = "bluesky-httpserver-lab"
-# The client application the lab's scripts act through, named by each token's azp claim.
+# The client applications the controller accepts, named by each token's azp claim: the lab's scripts act through
+# CLIENT; an agent application and a personal token helper are capped at proposing.
 CLIENT = "lab-cli"
+AGENT_CLIENT = "lab-agent"
+TOKEN_HELPER_CLIENT = "lab-token-helper"
 CONTROLLER_URL = "http://127.0.0.1:8000"
 ROLES = ("read", "propose", "operate", "admin")
 
@@ -71,6 +75,13 @@ provider = "oidc"
 issuer = {issuer}
 audience = {audience}
 jwks_uri = {jwks_uri}
+roles_claim = "roles"
+scope_claim = "scp"
+
+[identity.clients]
+{client} = "admin"
+{agent_client} = "propose"
+{token_helper_client} = "propose"
 
 [manager]
 control_address = {control_address}
@@ -131,8 +142,11 @@ def init() -> None:
                 "jwks_uri": JWKS_URI,
                 "control_address": f"ipc://{SOCKETS}/control",
                 "info_address": f"ipc://{SOCKETS}/info",
+                "client": CLIENT,
+                "agent_client": AGENT_CLIENT,
+                "token_helper_client": TOKEN_HELPER_CLIENT,
             }
-            # A JSON string is a valid TOML basic string.
+            # A JSON string is a valid TOML basic string, and so a valid key.
             SETTINGS.write_text(_SETTINGS.format(**{k: json.dumps(str(v)) for k, v in toml.items()}))
         V1_SOCKETS.mkdir(parents=True, exist_ok=True)
         V1_SOCKETS.chmod(0o700)
@@ -148,21 +162,30 @@ def init() -> None:
             _write_secret(V1_SETTINGS, _V1_SETTINGS.format(**{k: json.dumps(v) for k, v in yaml.items()}).encode())
 
 
-def mint(sub: str = "alice", role: str = "operate", ttl_seconds: int = 3600, client: str = CLIENT) -> str:
+def mint(
+    sub: str = "alice",
+    role: str = "operate",
+    ttl_seconds: int = 3600,
+    client: str = CLIENT,
+    scope: str | None = None,
+) -> str:
     """Return an access token for ``sub``, acting through ``client``, that grants ``role`` and expires
-    ``ttl_seconds`` from now."""
+    ``ttl_seconds`` from now; with ``scope``, it is a token acting for a person, whose delegated scope caps
+    ``role``."""
     key = _signing_key()
     now = int(time.time())
-    claims = {
+    claims: dict[str, Any] = {
         "iss": ISSUER,
         "aud": AUDIENCE,
         "sub": sub,
         "azp": client,
-        "scope": f"QueueServer.{role.capitalize()}",
+        "roles": [f"QueueServer.{role.capitalize()}"],
         "iat": now,
         "nbf": now,
         "exp": now + ttl_seconds,
     }
+    if scope is not None:
+        claims["scp"] = f"Queue.{scope.capitalize()}"
     return jwt.encode(claims, key, algorithm="RS256", headers={"kid": _public_jwk(key)["kid"]})
 
 
@@ -287,13 +310,20 @@ def main() -> None:
     token.add_argument(
         "--client", default=CLIENT, help=f"the client application it acts through (default: {CLIENT})"
     )
+    token.add_argument(
+        "--scope",
+        choices=ROLES,
+        default=None,
+        help="delegated scope of a token acting for a person; caps --role (default: none, as for an application's"
+        " own token)",
+    )
     args = parser.parse_args()
     if args.command == "init":
         init()
     elif args.command == "issuer":
         serve_issuer()
     else:
-        print(mint(args.sub, args.role, args.ttl, args.client))
+        print(mint(args.sub, args.role, args.ttl, args.client, args.scope))
 
 
 if __name__ == "__main__":

@@ -63,6 +63,9 @@ issuer = "https://idp.example/realms/facility"
 audience = "queueserver-api"
 jwks_uri = "https://idp.example/realms/facility/keys"
 
+[identity.clients]
+cli = "admin"
+
 [manager]
 control_address = "{control}"
 info_address = "{info}"

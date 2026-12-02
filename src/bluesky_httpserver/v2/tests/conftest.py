@@ -99,6 +99,7 @@ def server_settings(store_path: Path, **gateway: float) -> Settings:
                 "issuer": "https://idp.example/realms/facility",
                 "audience": "queueserver-api",
                 "jwks_uri": "https://idp.example/realms/facility/keys",
+                "clients": {CLIENT: "admin"},
             },
             "manager": {
                 "control_address": f"ipc://{store_path.parent}/manager-control",

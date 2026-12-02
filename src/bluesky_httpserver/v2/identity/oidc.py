@@ -6,7 +6,7 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 import httpx
 import jwt
 
-from .principal import AuthenticationFailed, IdentityProviderUnavailable, Principal, Role
+from .principal import AuthenticationFailed, ClientNotAllowed, IdentityProviderUnavailable, Principal, Role
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +26,7 @@ KEY_FETCH_TIMEOUT_SECONDS = 10.0
 MAX_LEEWAY_SECONDS = 300
 _ALGORITHM = "RS256"
 _ROLES_BY_CLAIM_VALUE = {role.claim_value: role for role in Role}
+_ROLES_BY_SCOPE_VALUE = {role.scope_value: role for role in Role}
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,9 @@ class OidcSettings:
         Value that must appear in ``aud``; identifies this API, not a client app.
     jwks_uri : str
         HTTPS URL of the issuer's signing keys (JWK Set).
+    clients : mapping of str to Role
+        Client applications whose tokens are accepted, each with the highest role a request through it may use;
+        tokens of any other client are refused.
     principal_claim : str
         Claim whose string value identifies the caller.
     client_claim : str
@@ -47,6 +51,10 @@ class OidcSettings:
         every change records which client made it.
     roles_claim : str
         Claim holding the caller's rights, as a space-delimited string or a list of strings.
+    scope_claim : str or None
+        Claim holding the delegated scopes of a token acting for a person; its ``Queue.<Role>`` values cap the
+        token's role. A token without the claim, such as an application's own token, is not capped by scope.
+        None: scopes are not read.
     leeway_seconds : int
         Clock skew tolerated on ``exp``, ``nbf`` and ``iat``, in seconds.
     """
@@ -54,9 +62,11 @@ class OidcSettings:
     issuer: str
     audience: str
     jwks_uri: str
+    clients: Mapping[str, Role]
     principal_claim: str = "sub"
     client_claim: str = "azp"
     roles_claim: str = "scope"
+    scope_claim: str | None = None
     leeway_seconds: int = 60
 
     def __post_init__(self) -> None:
@@ -65,6 +75,12 @@ class OidcSettings:
         _require_text("principal_claim", self.principal_claim)
         _require_text("client_claim", self.client_claim)
         _require_text("roles_claim", self.roles_claim)
+        if self.scope_claim is not None:
+            _require_text("scope_claim", self.scope_claim)
+        if not self.clients:
+            raise ValueError("clients must name at least one client application")
+        for client in self.clients:
+            _require_text("clients", client)
         url = urlsplit(self.jwks_uri)
         if url.scheme != "https" or not url.hostname or url.username is not None or url.password is not None:
             raise ValueError(f"jwks_uri must be an https URL without credentials, not {self.jwks_uri!r}")
@@ -74,7 +90,9 @@ class OidcSettings:
             )
 
     @classmethod
-    def entra(cls, *, tenant_id: str, client_id: str, leeway_seconds: int = 60) -> OidcSettings:
+    def entra(
+        cls, *, tenant_id: str, client_id: str, clients: Mapping[str, Role], leeway_seconds: int = 60
+    ) -> OidcSettings:
         """Settings for v2.0 access tokens of a single-tenant Microsoft Entra ID API registration.
 
         The caller is identified by ``oid``, the object ID of the user or service principal. Entra's ``sub``
@@ -82,7 +100,8 @@ class OidcSettings:
         audit ids could not be looked up in Entra or Microsoft Graph. The client app comes from ``azp``: the
         user's own client, or, in an on-behalf-of token, the agent's app that exchanged the user's token, which
         then acts as the user. Rights come from ``roles`` because app roles are the only rights claim present in
-        both user tokens and app-only (client-credentials) tokens.
+        both user tokens and app-only (client-credentials) tokens. Delegated scopes come from ``scp``, which
+        only tokens acting for a user carry.
         The API registration must set ``requestedAccessTokenVersion: 2``; v1.0 tokens have issuer
         ``https://sts.windows.net/{tenant}/`` and are rejected. The API registration must not also sign users
         in: Entra puts app roles in the ID tokens of an app that signs users in, and such an ID token has the
@@ -95,6 +114,9 @@ class OidcSettings:
             Directory (tenant) ID, a GUID.
         client_id : str
             Application (client) ID of the API registration, a GUID; the ``aud`` of its v2.0 access tokens.
+        clients : mapping of str to Role
+            Application (client) IDs whose tokens are accepted, GUIDs, each with the highest role a request
+            through it may use.
         leeway_seconds : int
             Clock skew tolerated on ``exp``, ``nbf`` and ``iat``, in seconds.
         """
@@ -104,9 +126,11 @@ class OidcSettings:
             issuer=f"https://login.microsoftonline.com/{tenant}/v2.0",
             audience=client,
             jwks_uri=f"https://login.microsoftonline.com/{tenant}/discovery/v2.0/keys",
+            clients={_canonical_guid("clients", key): role for key, role in clients.items()},
             principal_claim="oid",
             client_claim="azp",
             roles_claim="roles",
+            scope_claim="scp",
             leeway_seconds=leeway_seconds,
         )
 
@@ -148,7 +172,10 @@ class OidcAuthenticator:
         self._jwt = jwt.PyJWT({"require": ["exp", "iss", "aud"]})
 
     async def authenticate(self, token: str) -> Principal:
-        """Verify ``token`` and return the caller it identifies.
+        """Verify ``token`` and return the caller it identifies, with the role the request may use.
+
+        That role is the lowest of the identity's role, the token's delegated scope if it has one, and the cap
+        of the client application it was issued to.
 
         Raises
         ------
@@ -156,6 +183,8 @@ class OidcAuthenticator:
             The token is not a valid access token for this API.
         IdentityProviderUnavailable
             The token could not be checked because signing keys could not be fetched.
+        ClientNotAllowed
+            The token was issued to a client application not in ``settings.clients``.
         """
         if len(token) > MAX_TOKEN_LENGTH:
             raise AuthenticationFailed("token too large")
@@ -187,7 +216,15 @@ class OidcAuthenticator:
             raise AuthenticationFailed("invalid token claims")
         principal_id = _identifier(claims, self._settings.principal_claim, "principal")
         client_id = _identifier(claims, self._settings.client_claim, "client")
-        role = _highest_role(claims.get(self._settings.roles_claim))
+        held = _highest(claims.get(self._settings.roles_claim), _ROLES_BY_CLAIM_VALUE, "roles")
+        scope_claim = self._settings.scope_claim
+        if scope_claim is not None and scope_claim in claims:
+            granted = _highest(claims[scope_claim], _ROLES_BY_SCOPE_VALUE, "scope")
+            held = None if held is None or granted is None else min(held, granted)
+        cap = self._settings.clients.get(client_id)
+        if cap is None:
+            raise ClientNotAllowed(client_id)
+        role = None if held is None else min(held, cap)
         return Principal(id=principal_id, client_id=client_id, role=role, expires_at=int(claims["exp"]))
 
     async def _signing_key(self, kid: str) -> jwt.PyJWK:
@@ -284,8 +321,8 @@ def _identifier(claims: dict[str, Any], name: str, kind: str) -> str:
     return value
 
 
-def _highest_role(raw: Any) -> Role | None:
-    """Highest role granted by a rights claim; unrecognized values grant nothing."""
+def _highest(raw: Any, values_by_name: Mapping[str, Role], kind: str) -> Role | None:
+    """Highest role a ``kind`` claim grants, reading its values in ``values_by_name``; others grant nothing."""
     if raw is None:
         values: list[str] = []
     elif isinstance(raw, str):
@@ -293,8 +330,8 @@ def _highest_role(raw: Any) -> Role | None:
     elif isinstance(raw, list) and all(isinstance(value, str) for value in raw):
         values = raw
     else:
-        raise AuthenticationFailed("malformed roles claim")
-    return max((_ROLES_BY_CLAIM_VALUE[value] for value in values if value in _ROLES_BY_CLAIM_VALUE), default=None)
+        raise AuthenticationFailed(f"malformed {kind} claim")
+    return max((values_by_name[value] for value in values if value in values_by_name), default=None)
 
 
 def _require_text(name: str, value: str) -> None:

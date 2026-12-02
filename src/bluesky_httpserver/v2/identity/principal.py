@@ -33,6 +33,11 @@ class Role(IntEnum):
         """Value that grants this role in the access token's rights claim."""
         return f"QueueServer.{self.name.capitalize()}"
 
+    @property
+    def scope_value(self) -> str:
+        """Delegated scope that lets a token acting for a person use up to this role."""
+        return f"Queue.{self.name.capitalize()}"
+
 
 @dataclass(frozen=True)
 class Principal:
@@ -45,9 +50,10 @@ class Principal:
         caller's, whichever client it acts through.
     client_id : str
         Client application the caller acts through: its own client, or an agent acting on its behalf. Recorded
-        with every change the caller makes; it grants nothing.
+        with every change the caller makes; it grants nothing, but caps the role.
     role : Role or None
-        Highest role held; None if the caller holds no controller role.
+        Role the request may use: the lowest of the identity's role, the token's delegated scope and the
+        client's cap; None if it may use none.
     expires_at : int
         When the credential stops being valid, in Unix seconds; long-lived responses such as the event
         stream end then.
@@ -73,6 +79,14 @@ class IdentityProviderUnavailable(Exception):
 
     def __init__(self) -> None:
         super().__init__("identity provider signing keys are unavailable")
+
+
+class ClientNotAllowed(Exception):
+    """The token was issued to a client application the controller does not accept."""
+
+    def __init__(self, client_id: str):
+        self.client_id = client_id
+        super().__init__(f"client application {client_id} is not accepted")
 
 
 class InsufficientRole(Exception):
