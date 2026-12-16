@@ -277,6 +277,9 @@ properties:
       ssl_ciphers:
         type: string
         description: Ciphers to use (see stdlib ssl module's). Default TLSv1.
+      access_log:
+        type: boolean
+        description: Enable/Disable access log only, without changing log level.
   api_access:
     type: [object]
     additionalProperties: false
