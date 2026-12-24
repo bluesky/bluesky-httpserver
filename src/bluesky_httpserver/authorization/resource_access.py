@@ -22,7 +22,7 @@ class DefaultResourceAccessControl:
     Default resource access policy.
     The resource access policy associates users with user groups. The groups
     define the resources, such as plans and devices users can access. The
-    default policy assumes that all uses belong to a singe group (default user group).
+    default policy assumes that all users belong to a single group (default user group).
     The name of the group is returned by ``get_resource_name()`` method for any
     submitted ``username``. The hard-coded name for the default user group can be
     modified by passing the parameter ``default_group`` to the class constructor.

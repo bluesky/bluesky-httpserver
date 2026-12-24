@@ -152,7 +152,7 @@ def get_current_revision(engine):
     (revision,) = heads
     if revision not in ALL_REVISIONS:
         raise UnrecognizedDatabase(
-            f"The datbase {redacted_url} has an unrecognized revision {revision}. "
+            f"The database {redacted_url} has an unrecognized revision {revision}. "
             "It may have been created by a newer version of Tiled."
         )
     return revision

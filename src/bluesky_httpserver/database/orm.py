@@ -140,7 +140,7 @@ class APIKey(Timestamped, Base):
     __tablename__ = "api_keys"
 
     # Store the first_eight characters of the hex-encoded secret.
-    # The key holder can use this to identity the key.
+    # The key holder can use this to identify the key.
     # We do not store the full secret, only its sha256-hashed value.
     # A primary key on (first_eight, hashed_secret) enables
     # fast lookups.
@@ -160,7 +160,7 @@ class APIKey(Timestamped, Base):
 
 class Session(Timestamped, Base):
     """
-    This related to refresh tokens, which have a session uuid ("sid") claim.
+    This is related to refresh tokens, which have a session uuid ("sid") claim.
 
     When the client attempts to use a refresh token, we first check
     here to ensure that the "session", which is associated with a chain

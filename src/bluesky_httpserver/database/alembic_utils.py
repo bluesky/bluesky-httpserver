@@ -44,7 +44,7 @@ def temp_alembic_ini(database_uri):
 
     Parameters
     ----------
-    datbase_uri : str
+    database_uri : str
         The SQLAlchemy database url, e.g. `sqlite:///bluesky_httpserver.sqlite`.
 
     Returns
@@ -61,7 +61,7 @@ def temp_alembic_ini(database_uri):
 
 def main(args=None):
     """
-    This is runs the alembic CLI with a dynamically genericated config file.
+    This runs the alembic CLI with a dynamically generated config file.
 
     A database can be specified via TILED_DATABASE_URI, but it is not necessary to set
     it for operations that do not connect to any database, such as defining new database
@@ -69,7 +69,7 @@ def main(args=None):
 
     To define a new revision:
 
-    $ python -m tiled.database.alembic_utils revision -m "description..."
+    $ python -m bluesky_httpserver.database.alembic_utils revision -m "description..."
 
     """
     import subprocess
