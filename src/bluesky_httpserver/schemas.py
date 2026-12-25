@@ -261,7 +261,7 @@ class APIKeyWithSecret(APIKey):
 
 class Session(pydantic.BaseModel, **orm):
     """
-    This related to refresh tokens, which have a session uuid ("sid") claim.
+    This is related to refresh tokens, which have a session uuid ("sid") claim.
 
     When the client attempts to use a refresh token, we first check
     here to ensure that the "session", which is associated with a chain

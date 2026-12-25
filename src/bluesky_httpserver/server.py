@@ -48,7 +48,7 @@ def start_server():
         dest="http_server_port",
         action="store",
         default=None,
-        help=f"HTTP server port, e.g. '127.0.0.1' or 'localhost' (default: {default_http_server_port!r}).",
+        help=f"HTTP server port, e.g. 60610 (default: {default_http_server_port!r}).",
     )
 
     parser.add_argument(
@@ -66,7 +66,7 @@ def start_server():
         default=None,
         help="Path to configuration file or directory with configuration files. The path overrides "
         "the path defined in QSERVER_HTTP_SERVER_CONFIG environment variable. If the parameter and "
-        "the environemnt variable is not specified, then no configuration file is loaded.",
+        "the environment variable are not specified, then no configuration file is loaded.",
     )
 
     args = parser.parse_args()
@@ -193,7 +193,7 @@ def app_factory():
 
 def __getattr__(name):
     """
-    This supports tiled.server.app.app by creating app on demand.
+    This supports bluesky_httpserver.server.app by creating app on demand.
     """
     if name == "app":
         try:
